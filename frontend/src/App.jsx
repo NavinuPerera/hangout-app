@@ -606,6 +606,170 @@ function InvitationsPanel() {
 }
 
 
+// Keep all expense arithmetic in integer cents.
+function amountToCents(amount) {
+  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(String(amount ?? '').trim())
+  if (!match) return null
+  const cents = BigInt(match[1]) * 100n + BigInt((match[2] || '').padEnd(2, '0'))
+  return cents <= 999999999999n ? Number(cents) : null
+}
+
+function formatCents(cents) {
+  const value = BigInt(cents)
+  const absolute = value < 0n ? -value : value
+  return `$${absolute / 100n}.${String(absolute % 100n).padStart(2, '0')}`
+}
+
+// Split cents deterministically, including leftover pennies.
+function splitExpense(amount, ids) {
+  const cents = amountToCents(amount)
+  const participants = [...new Set(ids || [])].sort()
+  if (cents === null || cents <= 0 || !participants.length) return []
+  const base = Math.floor(cents / participants.length)
+  const remainder = cents % participants.length
+  return participants.map((id, index) => ({ id, cents: base + (index < remainder ? 1 : 0) }))
+}
+
+function EventBalances({ eventId, expenses, onRefreshExpenses }) {
+  const [balance, setBalance] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [refreshVersion, setRefreshVersion] = useState(0)
+
+  // Adding or deleting an expense updates the expenses array and therefore
+  // reloads the authoritative balance. Abort requests when leaving an event.
+  useEffect(() => {
+    const controller = new AbortController()
+
+    async function loadBalances() {
+      setLoading(true)
+      setError('')
+      setBalance(null)
+
+      try {
+        const response = await fetch(
+          `http://localhost:8080/expenses/event/${encodeURIComponent(eventId)}/balances`,
+          { credentials: 'include', signal: controller.signal }
+        )
+
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}))
+          throw new Error(body.error || `Failed to load balances (${response.status}).`)
+        }
+
+        const data = await response.json()
+        // Check the expected API shape, so malformed data cannot look like $0.
+        if (!Array.isArray(data.balances) ||
+            ![data.netCents, data.owedToYouCents, data.youOweCents]
+              .every(value => typeof value === 'string' && /^-?\d+$/.test(value)) ||
+            !data.balances.every(person =>
+              typeof person.netCents === 'string' && /^-?\d+$/.test(person.netCents) &&
+              Array.isArray(person.breakdown) && person.breakdown.every(item =>
+                typeof item.signedCents === 'string' && /^-?\d+$/.test(item.signedCents)))) {
+          throw new Error('Unexpected balance response.')
+        }
+
+        if (!controller.signal.aborted) setBalance(data)
+      } catch (err) {
+        if (!controller.signal.aborted) setError(err.message)
+      } finally {
+        if (!controller.signal.aborted) setLoading(false)
+      }
+    }
+
+    loadBalances()
+    return () => controller.abort()
+  }, [eventId, expenses, refreshVersion])
+
+  const rowStyle = { display: 'flex', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }
+
+  return (
+    <section className="invited-section" style={{ marginTop: '16px' }} aria-label="Your event balances">
+      <div style={{ ...rowStyle, alignItems: 'center', marginBottom: '10px' }}>
+        <p className="invited-label" style={{ margin: 0 }}>Your balances</p>
+        <button
+          className="secondary-button"
+          type="button"
+          disabled={loading}
+          onClick={() => {
+            onRefreshExpenses()
+            setRefreshVersion(version => version + 1)
+          }}
+        >
+          Refresh
+        </button>
+      </div>
+
+      {loading ? (
+        <p role="status" className="invited-empty">Calculating balances...</p>
+      ) : error ? (
+        <p role="alert">{error}</p>
+      ) : balance && (
+        <>
+          <div style={{ border: '1px solid var(--border, #e5e7eb)', borderRadius: '12px', padding: '12px', display: 'grid', gap: '8px' }}>
+            <div style={rowStyle}>
+              <span>You are owed</span>
+              <strong>{formatCents(balance.owedToYouCents)}</strong>
+            </div>
+            <div style={rowStyle}>
+              <span>You owe</span>
+              <strong>{formatCents(balance.youOweCents)}</strong>
+            </div>
+            <div style={{ ...rowStyle, paddingTop: '8px', borderTop: '1px solid var(--border, #e5e7eb)' }}>
+              <strong>Net balance</strong>
+              <strong>
+                {BigInt(balance.netCents) > 0n ? '+' : BigInt(balance.netCents) < 0n ? '−' : ''}
+                {formatCents(balance.netCents)}
+              </strong>
+            </div>
+          </div>
+
+          {balance.balances.length === 0 ? (
+            <p className="invited-empty" style={{ marginTop: '12px' }}>No shared debts involving you yet.</p>
+          ) : (
+            <div style={{ display: 'grid', gap: '8px', marginTop: '12px' }}>
+              {balance.balances.map(person => {
+                const net = BigInt(person.netCents)
+                return (
+                  <details key={person.userId} style={{ border: '1px solid var(--border, #e5e7eb)', borderRadius: '12px', padding: '12px' }}>
+                    <summary style={{ cursor: 'pointer', overflowWrap: 'anywhere' }}>
+                      <strong>
+                        {net > 0n
+                          ? `${person.name} owes you ${formatCents(net)}`
+                          : net < 0n
+                            ? `You owe ${person.name} ${formatCents(net)}`
+                            : `You and ${person.name}: even`}
+                      </strong>
+                    </summary>
+                    <div style={{ display: 'grid', gap: '10px', marginTop: '12px' }}>
+                      {person.breakdown.map(item => (
+                        <div key={item.expenseId} style={{ ...rowStyle, borderTop: '1px solid var(--border, #e5e7eb)', paddingTop: '8px' }}>
+                          <span style={{ overflowWrap: 'anywhere' }}>
+                            {item.description}
+                            <small style={{ display: 'block' }}>
+                              {BigInt(item.signedCents) > 0n ? 'They owe you' : 'You owe them'}
+                            </small>
+                          </span>
+                          <strong>{BigInt(item.signedCents) > 0n ? '+' : '−'}{formatCents(item.signedCents)}</strong>
+                        </div>
+                      ))}
+                      <div style={rowStyle}>
+                        <strong>Net</strong>
+                        <strong>{net > 0n ? '+' : net < 0n ? '−' : ''}{formatCents(net)}</strong>
+                      </div>
+                    </div>
+                  </details>
+                )
+              })}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
+
 function App() {
 
   // Spring Boot API
@@ -622,6 +786,7 @@ function App() {
   const [acceptedInvitations, setAcceptedInvitations] = useState([])
   const [eventRsvps, setEventRsvps] = useState({})
   const [eventExpenses, setEventExpenses] = useState({})
+  const [expenseLoadError, setExpenseLoadError] = useState({})
   const [expenseEvent, setExpenseEvent] = useState(null)
   const [expenseDescription, setExpenseDescription] = useState('')
   const [expenseAmount, setExpenseAmount] = useState('')
@@ -629,6 +794,16 @@ function App() {
   const [expenseParticipantIds, setExpenseParticipantIds] = useState([])
   const [expenseSaving, setExpenseSaving] = useState(false)
   const [expenseError, setExpenseError] = useState('')
+  const [currentUserId, setCurrentUserId] = useState(null)
+  const [deletingExpenseId, setDeletingExpenseId] = useState(null)
+  const [expenseActionError, setExpenseActionError] = useState({})
+
+  useEffect(() => {
+    fetch('http://localhost:8080/auth/me', { credentials: 'include' })
+      .then(response => response.ok ? response.json() : null)
+      .then(data => setCurrentUserId(data?.id || data?.user?.id || null))
+      .catch(error => console.error('Unable to load current user:', error))
+  }, [])
 
   // Real accepted friends loaded from the Friends API
   const [friends, setFriends] = useState([])
@@ -768,6 +943,7 @@ function App() {
 
 
   async function fetchEventExpenses(eventId) {
+    setExpenseLoadError(current => ({ ...current, [eventId]: '' }))
 
     try {
 
@@ -792,6 +968,7 @@ function App() {
     } catch (error) {
 
       console.error(`Error loading expenses for event ${eventId}:`, error)
+      setExpenseLoadError(current => ({ ...current, [eventId]: error.message }))
 
     }
   }
@@ -1229,6 +1406,34 @@ function App() {
     return members
   }
 
+  function expenseMemberName(event, id) {
+    if (id === currentUserId) return 'You'
+    const member = getExpenseMembers(event).find(member => member.id === id)
+    const guest = (eventRsvps[event.id] || []).find(rsvp => rsvp.user?.id === id)?.user
+    return member?.name || guest?.name || guest?.email || 'Former or unknown member'
+  }
+
+  async function deleteExpense(eventId, expense) {
+    if (deletingExpenseId || !window.confirm(`Delete "${expense.description}"?`)) return
+    setDeletingExpenseId(expense.id)
+    setExpenseActionError(current => ({ ...current, [eventId]: '' }))
+    try {
+      const response = await fetch(`http://localhost:8080/expenses/${expense.id}`, {
+        method: 'DELETE', credentials: 'include'
+      })
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}))
+        throw new Error(body.error || 'Failed to delete expense.')
+      }
+      setEventExpenses(current => ({ ...current, [eventId]: (current[eventId] || []).filter(item => item.id !== expense.id) }))
+      await fetchEventExpenses(eventId)
+    } catch (error) {
+      setExpenseActionError(current => ({ ...current, [eventId]: error.message }))
+    } finally {
+      setDeletingExpenseId(null)
+    }
+  }
+
   function openExpenseForm(event) {
     const members = getExpenseMembers(event)
     setExpenseEvent(event)
@@ -1261,15 +1466,15 @@ function App() {
     if (!expenseEvent) return
 
     const description = expenseDescription.trim()
-    const amount = Number(expenseAmount)
+    const amount = amountToCents(expenseAmount)
 
-    if (!description) {
-      setExpenseError('Enter an expense description.')
+    if (!description || description.length > 255) {
+      setExpenseError('Enter an expense description (1–255 characters).')
       return
     }
 
-    if (!Number.isFinite(amount) || amount <= 0) {
-      setExpenseError('Enter an amount greater than $0.')
+    if (amount === null || amount <= 0) {
+      setExpenseError('Enter a positive amount with at most two decimal places.')
       return
     }
 
@@ -1295,7 +1500,7 @@ function App() {
           credentials: 'include',
           body: JSON.stringify({
             description,
-            amount: amount.toFixed(2),
+            amount: expenseAmount.trim(),
             paidByUserId: expensePaidByUserId,
             participantUserIds: expenseParticipantIds
           })
@@ -1313,6 +1518,14 @@ function App() {
         throw new Error(message)
       }
 
+      const savedExpense = await response.json()
+      setEventExpenses(current => ({
+        ...current,
+        [expenseEvent.id]: [
+          savedExpense,
+          ...(current[expenseEvent.id] || []).filter(item => item.id !== savedExpense.id)
+        ]
+      }))
       await fetchEventExpenses(expenseEvent.id)
       setExpenseEvent(null)
       setExpenseDescription('')
@@ -1329,14 +1542,7 @@ function App() {
   }
 
   const expenseMembers = expenseEvent ? getExpenseMembers(expenseEvent) : []
-  const expenseAmountNumber = Number(expenseAmount)
-  const expenseShare =
-    Number.isFinite(expenseAmountNumber) &&
-    expenseAmountNumber > 0 &&
-    expenseParticipantIds.length > 0
-      ? expenseAmountNumber / expenseParticipantIds.length
-      : 0
-
+  const expenseShares = splitExpense(expenseAmount, expenseParticipantIds)
 
   // ==========================================
   // USER INTERFACE
@@ -1793,39 +1999,52 @@ function App() {
                       </p>
 
                       <strong>
-                        ${((eventExpenses[event.id] || []).reduce(
-                          (total, expense) => total + Number(expense.amount || 0),
-                          0
-                        )).toFixed(2)}
+                        {eventExpenses[event.id] ? formatCents((eventExpenses[event.id] || []).reduce(
+                          (total, expense) => total + BigInt(amountToCents(expense.amount) ?? 0),
+                          0n
+                        )) : '—'}
                       </strong>
                     </div>
 
-                    {(eventExpenses[event.id] || []).length === 0 ? (
+                    {expenseLoadError[event.id] && (
+                      <p role="alert">{expenseLoadError[event.id]}. Refresh to try again.</p>
+                    )}
+                    {!eventExpenses[event.id] ? (
+                      !expenseLoadError[event.id] && <p role="status" className="invited-empty">Loading expenses...</p>
+                    ) : eventExpenses[event.id].length === 0 ? (
                       <p className="invited-empty">
                         No expenses added yet.
                       </p>
                     ) : (
                       <div style={{ display: 'grid', gap: '8px' }}>
                         {(eventExpenses[event.id] || []).map((expense) => (
-                          <div
-                            key={expense.id}
-                            style={{
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              alignItems: 'center',
-                              gap: '12px'
-                            }}
-                          >
-                            <span>{expense.description}</span>
-                            <strong>${Number(expense.amount || 0).toFixed(2)}</strong>
+                          <div key={expense.id} style={{ border: '1px solid var(--border, #e5e7eb)', borderRadius: '12px', padding: '12px' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px' }}>
+                              <strong>{expense.description}</strong>
+                              <strong>{formatCents(amountToCents(expense.amount) ?? 0)}</strong>
+                            </div>
+                            <p style={{ margin: '6px 0' }}>Paid by {expenseMemberName(event, expense.paidByUserId)}</p>
+                            {splitExpense(expense.amount, expense.participantUserIds).map(share => (
+                              <div key={share.id} style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+                                <span>{expenseMemberName(event, share.id)}</span>
+                                <span>{formatCents(share.cents)}</span>
+                              </div>
+                            ))}
+                            {(event.participation === 'HOSTING' || (currentUserId && currentUserId === expense.createdByUserId)) && (
+                              <button className="danger-button" type="button" style={{ marginTop: '8px' }} disabled={!!deletingExpenseId} onClick={() => deleteExpense(event.id, expense)}>
+                                <Icon name="trash" size={16} /> {deletingExpenseId === expense.id ? 'Deleting...' : 'Delete expense'}
+                              </button>
+                            )}
                           </div>
                         ))}
                       </div>
                     )}
 
+                    {expenseActionError[event.id] && <p role="alert">{expenseActionError[event.id]}</p>}
                     <button
                       className="secondary-button"
                       type="button"
+                      disabled={!eventRsvps[event.id]}
                       onClick={() => openExpenseForm(event)}
                       style={{ marginTop: '12px' }}
                     >
@@ -1861,6 +2080,12 @@ function App() {
 
                     </div>
                   )}
+
+                  <EventBalances
+                    eventId={event.id}
+                    expenses={eventExpenses[event.id]}
+                    onRefreshExpenses={() => fetchEventExpenses(event.id)}
+                  />
 
                 </article>
 
@@ -1900,6 +2125,7 @@ function App() {
                 type="text"
                 autoFocus
                 placeholder="Dinner, tickets, Uber..."
+                maxLength={255}
                 value={expenseDescription}
                 onChange={(e) => setExpenseDescription(e.target.value)}
               />
@@ -1954,11 +2180,12 @@ function App() {
 
             <div style={{ padding: '14px 16px', border: '1px solid var(--border, #e5e7eb)', borderRadius: '14px', marginBottom: '16px' }}>
               <span style={{ opacity: 0.7 }}>Equal split</span>
-              <strong style={{ display: 'block', marginTop: '4px' }}>
-                {expenseParticipantIds.length > 0
-                  ? `$${expenseShare.toFixed(2)} per person`
-                  : 'Select at least one person'}
-              </strong>
+              {expenseShares.length ? expenseShares.map(share => (
+                <div key={share.id} style={{ display: 'flex', justifyContent: 'space-between', marginTop: '4px' }}>
+                  <span>{expenseMemberName(expenseEvent, share.id)}</span>
+                  <strong>{formatCents(share.cents)}</strong>
+                </div>
+              )) : <p>Enter an amount and select participants.</p>}
             </div>
 
             {expenseError && <p role="alert" style={{ marginBottom: '16px' }}>{expenseError}</p>}

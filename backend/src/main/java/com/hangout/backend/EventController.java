@@ -3,8 +3,8 @@ package com.hangout.backend;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.Map;
@@ -20,13 +20,16 @@ public class EventController {
 
     private final EventRepository eventRepository;
     private final EventInvitationRepository invitationRepository;
+    private final ExpenseRepository expenseRepository;
 
     public EventController(
             EventRepository eventRepository,
-            EventInvitationRepository invitationRepository) {
+            EventInvitationRepository invitationRepository,
+            ExpenseRepository expenseRepository) {
 
         this.eventRepository = eventRepository;
         this.invitationRepository = invitationRepository;
+        this.expenseRepository = expenseRepository;
     }
 
     // ==========================================
@@ -66,8 +69,8 @@ public class EventController {
 
         event.setId(UUID.randomUUID().toString());
 
-        // Ownership always comes from the logged-in user's
-        // server session, not from frontend data.
+        // Ownership comes from the authenticated
+        // server session, never from the frontend.
         event.setOwnerId(userId);
 
         Event savedEvent =
@@ -102,12 +105,10 @@ public class EventController {
         if (event == null) {
             return ResponseEntity
                     .status(HttpStatus.NOT_FOUND)
-                    .body(
-                            Map.of(
-                                    "error",
-                                    "Event not found"
-                            )
-                    );
+                    .body(Map.of(
+                            "error",
+                            "Event not found"
+                    ));
         }
 
         event.setName(updatedEvent.getName());
@@ -145,18 +146,16 @@ public class EventController {
         if (event == null) {
             return ResponseEntity
                     .status(HttpStatus.NOT_FOUND)
-                    .body(
-                            Map.of(
-                                    "error",
-                                    "Event not found"
-                            )
-                    );
+                    .body(Map.of(
+                            "error",
+                            "Event not found"
+                    ));
         }
 
-        // Delete all invitation / RSVP records for this
-        // event before deleting the event itself.
+        // Remove invitation rows before removing the event
+        // so deleted events do not leave stale RSVP records.
+        expenseRepository.deleteByEventId(id);
         invitationRepository.deleteByEventId(id);
-
         eventRepository.delete(event);
 
         return ResponseEntity.ok(
@@ -171,12 +170,9 @@ public class EventController {
     // AUTHENTICATION HELPERS
     // ==========================================
 
-    private String getUserId(
-            HttpSession session) {
+    private String getUserId(HttpSession session) {
 
-        return (String) session.getAttribute(
-                "userId"
-        );
+        return (String) session.getAttribute("userId");
     }
 
     private ResponseEntity<Map<String, String>>
@@ -184,11 +180,9 @@ public class EventController {
 
         return ResponseEntity
                 .status(HttpStatus.UNAUTHORIZED)
-                .body(
-                        Map.of(
-                                "error",
-                                "Not logged in"
-                        )
-                );
+                .body(Map.of(
+                        "error",
+                        "Not logged in"
+                ));
     }
 }
