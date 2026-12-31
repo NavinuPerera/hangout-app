@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import './App.css'
+import './ExpenseDashboard.css'
 
 // ==========================================
 // UI-ONLY HELPERS (display formatting + icons)
@@ -630,7 +631,628 @@ function splitExpense(amount, ids) {
   return participants.map((id, index) => ({ id, cents: base + (index < remainder ? 1 : 0) }))
 }
 
-function EventBalances({ eventId, expenses, onRefreshExpenses }) {
+function isBalanceResponse(data, requireEvents = false) {
+  const cents = value => typeof value === 'string' && /^-?\d+$/.test(value)
+  const nonnegativeCents = value => typeof value === 'string' && /^\d+$/.test(value)
+
+  const validBalances = !!data && nonnegativeCents(data.owedToYouCents) &&
+    nonnegativeCents(data.youOweCents) && cents(data.netCents) &&
+    Array.isArray(data.balances) &&
+    data.balances.every(person =>
+      typeof person.userId === 'string' && typeof person.name === 'string' &&
+      cents(person.netCents) && Array.isArray(person.breakdown) &&
+      person.breakdown.every(item =>
+        typeof item.expenseId === 'string' && cents(item.signedCents) &&
+        (!requireEvents || (typeof item.eventId === 'string' &&
+          typeof item.eventName === 'string'))
+      )
+    )
+
+  if (!validBalances || !requireEvents) return validBalances
+
+  if (!Array.isArray(data.eventSummaries) || !data.eventSummaries.every(event =>
+    typeof event.eventId === 'string' && typeof event.eventName === 'string' &&
+    ['OUTSTANDING', 'PENDING_CONFIRMATION', 'CLOSED', 'NO_SHARED_DEBTS'].includes(event.status) &&
+    nonnegativeCents(event.owedToYouCents) && nonnegativeCents(event.youOweCents) &&
+    cents(event.netCents) && Number.isInteger(event.pendingPaymentCount) &&
+    event.pendingPaymentCount >= 0 && Number.isInteger(event.recordCount) && event.recordCount >= 0 &&
+    (event.status !== 'CLOSED' ||
+      (BigInt(event.owedToYouCents) === 0n && BigInt(event.youOweCents) === 0n &&
+        BigInt(event.netCents) === 0n && event.pendingPaymentCount === 0 && event.recordCount > 0))
+  )) return false
+
+  const eventIds = new Set(data.eventSummaries.map(event => event.eventId))
+  return eventIds.size === data.eventSummaries.length &&
+    data.balances.every(person => person.breakdown.every(item => eventIds.has(item.eventId)))
+}
+
+function signedBalance(cents) {
+  const amount = BigInt(cents)
+  return `${amount > 0n ? '+' : amount < 0n ? '−' : ''}${formatCents(amount)}`
+}
+
+function balanceTone(cents) {
+  const amount = BigInt(cents)
+  return amount > 0n ? 'positive' : amount < 0n ? 'negative' : 'neutral'
+}
+
+// Keep the event totals exact, including the leftover pennies allocated
+// by the backend. Group by ID, never by names (names may be repeated).
+function groupBalanceEvents(items) {
+  const events = new Map()
+  for (const item of items) {
+    if (!events.has(item.eventId)) {
+      events.set(item.eventId, {
+        id: item.eventId,
+        name: item.eventName,
+        net: 0n,
+        expenses: []
+      })
+    }
+    const event = events.get(item.eventId)
+    event.net += BigInt(item.signedCents)
+    event.expenses.push(item)
+  }
+  return [...events.values()].sort((a, b) =>
+    a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+}
+
+// Payment activity doubles as an in-app notification feed. A logged-in
+// viewer sees only records where they are payer or recipient.
+function usePaymentActivity() {
+  const [records, setRecords] = useState(null)
+  const [error, setError] = useState('')
+  const [refreshVersion, setRefreshVersion] = useState(0)
+
+  useEffect(() => {
+    let controller
+
+    async function loadPayments() {
+      controller?.abort()
+      const request = new AbortController()
+      controller = request
+
+      try {
+        const response = await fetch('http://localhost:8080/settlements', {
+          credentials: 'include',
+          signal: request.signal
+        })
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}))
+          throw new Error(body.error || `Couldn't load payment activity (${response.status}).`)
+        }
+        const data = await response.json()
+        if (!Array.isArray(data) || !data.every(payment =>
+          typeof payment.id === 'string' &&
+          typeof payment.eventId === 'string' &&
+          typeof payment.eventName === 'string' &&
+          typeof payment.payerId === 'string' &&
+          typeof payment.payerName === 'string' &&
+          typeof payment.recipientId === 'string' &&
+          typeof payment.recipientName === 'string' &&
+          typeof payment.incoming === 'boolean' &&
+          typeof payment.amountCents === 'string' && /^\d+$/.test(payment.amountCents) &&
+          ['PENDING', 'CONFIRMED', 'DISPUTED', 'CANCELLED'].includes(payment.status)
+        )) {
+          throw new Error('Unexpected payment activity response.')
+        }
+        if (!request.signal.aborted) {
+          setRecords(data)
+          setError('')
+        }
+      } catch (err) {
+        if (!request.signal.aborted) setError(err.message)
+      }
+    }
+
+    loadPayments()
+    const timer = window.setInterval(loadPayments, 15000)
+    window.addEventListener('focus', loadPayments)
+    return () => {
+      controller?.abort()
+      window.clearInterval(timer)
+      window.removeEventListener('focus', loadPayments)
+    }
+  }, [refreshVersion])
+
+  const pendingIncoming = (records || []).filter(
+    payment => payment.incoming && payment.status === 'PENDING'
+  ).length
+
+  // Only re-fetch balances when payment IDs or their states actually change.
+  const signature = (records || []).map(
+    payment => `${payment.id}:${payment.status}`
+  ).sort().join('|')
+
+  return {
+    records,
+    error,
+    pendingIncoming,
+    signature,
+    refresh: () => setRefreshVersion(version => version + 1)
+  }
+}
+
+function paymentCounterparty(payment) {
+  return payment.incoming ? payment.payerId : payment.recipientId
+}
+
+function pendingPaymentFor(records, eventId, personId) {
+  return (records || []).find(payment =>
+    payment.status === 'PENDING' &&
+    payment.eventId === eventId &&
+    paymentCounterparty(payment) === personId)
+}
+
+function breakdownLabel(item) {
+  if (item.kind === 'PAYMENT') {
+    return BigInt(item.signedCents) > 0n ? 'Confirmed payment you sent' : 'Confirmed payment you received'
+  }
+  return BigInt(item.signedCents) > 0n ? 'They owe you' : 'You owe them'
+}
+
+function PaymentActivity({ payments, busy, onAction }) {
+  const rows = payments.records || []
+  const pending = rows.filter(payment => payment.status === 'PENDING')
+  const history = rows.filter(payment => payment.status !== 'PENDING')
+
+  function renderPayment(payment) {
+    const person = payment.incoming ? payment.payerName : payment.recipientName
+    const statusText = {
+      PENDING: payment.incoming ? 'Awaiting your confirmation' : 'Awaiting their confirmation',
+      CONFIRMED: 'Confirmed',
+      DISPUTED: 'Disputed',
+      CANCELLED: 'Cancelled'
+    }[payment.status]
+    const date = payment.createdAt ? new Date(payment.createdAt) : null
+
+    return (
+      <article className="payment-record" key={payment.id}>
+        <div className="payment-record-top">
+          <div>
+            <strong>{payment.incoming ? person + ' reported paying you' : 'You reported paying ' + person}</strong>
+            <p>{payment.eventName}</p>
+            {date && !Number.isNaN(date.getTime()) && <small>{date.toLocaleString()}</small>}
+          </div>
+          <strong className="payment-record-amount">{formatCents(payment.amountCents)}</strong>
+        </div>
+        <div className="payment-status-row">
+          <span className={`payment-status payment-status--${payment.status.toLowerCase()}`}>
+            {statusText}
+          </span>
+          {payment.status === 'PENDING' && payment.incoming && (
+            <div className="payment-actions">
+              <button className="primary-button" type="button" disabled={busy || !!payments.error}
+                onClick={() => onAction(payment, 'confirm')}>
+                Confirm receipt
+              </button>
+              <button className="secondary-button" type="button" disabled={busy || !!payments.error}
+                onClick={() => onAction(payment, 'dispute')}>
+                Dispute
+              </button>
+            </div>
+          )}
+          {payment.status === 'PENDING' && !payment.incoming && (
+            <button className="secondary-button" type="button" disabled={busy || !!payments.error}
+              onClick={() => onAction(payment, 'cancel')}>
+              Cancel request
+            </button>
+          )}
+        </div>
+      </article>
+    )
+  }
+
+  return (
+    <section className="payment-activity" aria-label="Payment notifications and history">
+      <div className="section-heading">
+        <h2>Payment activity</h2>
+        <span className="event-count">{payments.pendingIncoming} to confirm</span>
+      </div>
+      {payments.error && (
+        <div role="alert" className="wallet-notice">
+          <span>{payments.error}</span>
+          <button className="secondary-button" type="button" onClick={payments.refresh}>Retry</button>
+        </div>
+      )}
+      {!payments.records && !payments.error && <p role="status">Loading payment activity…</p>}
+      {payments.records && (
+        <>
+          {pending.length ? (
+            <div className="payment-list">{pending.map(renderPayment)}</div>
+          ) : (
+            <p className="wallet-note">No payments waiting for confirmation.</p>
+          )}
+          {history.length > 0 && (
+            <details className="payment-history">
+              <summary>Payment history ({history.length})</summary>
+              <div className="payment-list">{history.map(renderPayment)}</div>
+            </details>
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
+// Status comes from the backend's per-person, per-event calculation.
+// Never classify an event as closed using only the overall net balance.
+function partitionFinancialEvents(balance) {
+  const openEvents = balance.eventSummaries.filter(event =>
+    event.status === 'OUTSTANDING' || event.status === 'PENDING_CONFIRMATION')
+  const closedEvents = balance.eventSummaries.filter(event => event.status === 'CLOSED')
+  const openIds = new Set(openEvents.map(event => event.eventId))
+  const closedIds = new Set(closedEvents.map(event => event.eventId))
+  const closedPeopleByEvent = new Map()
+  const openPeople = []
+
+  for (const person of balance.balances) {
+    const openBreakdown = []
+    const closedBreakdowns = new Map()
+
+    for (const item of person.breakdown) {
+      if (openIds.has(item.eventId)) {
+        openBreakdown.push(item)
+      } else if (closedIds.has(item.eventId)) {
+        if (!closedBreakdowns.has(item.eventId)) closedBreakdowns.set(item.eventId, [])
+        closedBreakdowns.get(item.eventId).push(item)
+      }
+    }
+
+    if (openBreakdown.length) {
+      // A closed event has zero balance with every person, so the
+      // server-provided overall individual net remains unchanged.
+      openPeople.push({ ...person, breakdown: openBreakdown })
+    }
+    for (const [eventId, breakdown] of closedBreakdowns) {
+      if (!closedPeopleByEvent.has(eventId)) closedPeopleByEvent.set(eventId, [])
+      closedPeopleByEvent.get(eventId).push({ userId: person.userId, name: person.name, breakdown })
+    }
+  }
+  return { openEvents, openPeople, closedEvents, closedPeopleByEvent }
+}
+
+function ClosedEvents({ events, peopleByEvent, onViewEvent }) {
+  return (
+    <section className="wallet-closed" aria-label="Personally settled events">
+      <div className="section-heading">
+        <h2>Closed / settled</h2>
+        <span className="event-count">{events.length} {events.length === 1 ? 'event' : 'events'}</span>
+      </div>
+      <p className="wallet-note closed-explanation">
+        All your balances for these events are settled. Other participants might still have outstanding amounts.
+      </p>
+
+      {!events.length ? (
+        <div className="empty-state">
+          <div className="empty-icon" aria-hidden="true"><Icon name="check" size={32} /></div>
+          <h3>No settled events yet</h3>
+          <p>Once your balances are fully cleared, the event will appear here.</p>
+        </div>
+      ) : (
+        <div className="wallet-people-list">
+          {events.map(event => (
+            <details className="wallet-person closed-event" key={event.eventId}>
+              <summary className="wallet-person-summary">
+                <span className="wallet-person-name">
+                  <span className="closed-check" aria-hidden="true"><Icon name="check" size={20} /></span>
+                  <span className="wallet-person-info">
+                    <strong>{event.eventName}</strong>
+                    <small>Settled for you</small>
+                  </span>
+                </span>
+                <span className="wallet-amount wallet-amount--positive">{formatCents(event.netCents)}</span>
+              </summary>
+              <div className="wallet-person-detail">
+                {(peopleByEvent.get(event.eventId) || []).map(person => (
+                  <section className="wallet-event" key={person.userId}>
+                    <div className="wallet-event-heading">
+                      <h3>{person.name}</h3>
+                      <strong className="wallet-amount wallet-amount--positive">$0.00</strong>
+                    </div>
+                    {person.breakdown.map(item => (
+                      <div className="wallet-expense-row" key={item.expenseId}>
+                        <div>
+                          <span>{item.description || 'Expense'}</span>
+                          <small>{breakdownLabel(item)}</small>
+                        </div>
+                        <strong>{signedBalance(item.signedCents)}</strong>
+                      </div>
+                    ))}
+                  </section>
+                ))}
+                <div className="closed-event-actions">
+                  <button className="secondary-button" type="button" onClick={() => onViewEvent(event.eventId, true)}>
+                    View event <Icon name="calendar" size={16} />
+                  </button>
+                </div>
+              </div>
+            </details>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+function ExpenseDashboard({ payments, onViewEvent }) {
+  const [balance, setBalance] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [refreshVersion, setRefreshVersion] = useState(0)
+  const [paymentBusy, setPaymentBusy] = useState(false)
+  const [paymentMessage, setPaymentMessage] = useState('')
+  const [paymentActionError, setPaymentActionError] = useState('')
+
+  // The dashboard mounts again each time the Expenses tab is opened.
+  // Always reload it from the server; no stale cached totals from other events.
+  useEffect(() => {
+    const controller = new AbortController()
+    let inFlight = false
+
+    async function loadDashboard() {
+      if (inFlight) return
+      inFlight = true
+      setLoading(true)
+      setError('')
+
+      try {
+        const response = await fetch('http://localhost:8080/expenses/balances', {
+          credentials: 'include',
+          signal: controller.signal
+        })
+
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}))
+          throw new Error(body.error || `Unable to load balances (${response.status}).`)
+        }
+
+        const data = await response.json()
+        if (!isBalanceResponse(data, true)) {
+          throw new Error('Unexpected balance response. Make sure the backend is updated.')
+        }
+
+        if (!controller.signal.aborted) setBalance(data)
+      } catch (err) {
+        if (!controller.signal.aborted) setError(err.message)
+      } finally {
+        inFlight = false
+        if (!controller.signal.aborted) setLoading(false)
+      }
+    }
+
+    loadDashboard()
+    // Check for newly added expenses as well as payment status changes.
+    // A closed event may reopen even when nobody has made a new payment yet.
+    const timer = window.setInterval(() => {
+      if (!controller.signal.aborted) loadDashboard()
+    }, 15000)
+    return () => {
+      window.clearInterval(timer)
+      controller.abort()
+    }
+  }, [refreshVersion, payments.signature])
+
+  async function sendPaymentRequest(url, body, message) {
+    if (paymentBusy) return
+    setPaymentBusy(true)
+    setPaymentActionError('')
+    setPaymentMessage('')
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {})
+      })
+      const result = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(result.error || 'Unable to update the payment.')
+      setPaymentMessage(result.message || message)
+    } catch (err) {
+      setPaymentActionError(err.message)
+    } finally {
+      payments.refresh()
+      setRefreshVersion(version => version + 1)
+      setPaymentBusy(false)
+    }
+  }
+
+  function recordPayment(person, event) {
+    if (event.net >= 0n || pendingPaymentFor(payments.records, event.id, person.userId)) return
+    const amount = -event.net
+    if (!window.confirm(
+      `Have you already paid ${person.name} ${formatCents(amount)} for "${event.name}" outside Hangout? This only records the payment; no money is transferred.`
+    )) return
+
+    sendPaymentRequest('http://localhost:8080/settlements', {
+      eventId: event.id,
+      recipientId: person.userId,
+      amountCents: amount.toString()
+    }, 'Payment recorded. Awaiting confirmation.')
+  }
+
+  function resolvePayment(payment, action) {
+    const question = action === 'confirm'
+      ? `Confirm that you actually received ${formatCents(payment.amountCents)} from ${payment.payerName}?`
+      : action === 'dispute' ? 'Dispute this payment record? It will not change the balance.'
+        : 'Cancel your pending payment record? It will not change the balance.'
+    if (!window.confirm(question)) return
+    sendPaymentRequest(
+      `http://localhost:8080/settlements/${encodeURIComponent(payment.id)}/${action}`,
+      null,
+      'Payment updated.'
+    )
+  }
+
+  const sections = balance ? partitionFinancialEvents(balance) : {
+    openEvents: [], openPeople: [], closedEvents: [], closedPeopleByEvent: new Map()
+  }
+
+  return (
+    <main className="page wallet-page" id="expenses">
+      <section className="hero-section">
+        <div>
+          <h1>Your expenses</h1>
+          <p className="hero-description">
+            Track what you owe and what others owe you across all your events.
+          </p>
+        </div>
+        <button
+          type="button"
+          className="secondary-button"
+          disabled={loading}
+          onClick={() => {
+            payments.refresh()
+            setRefreshVersion(version => version + 1)
+          }}
+        >
+          {loading ? 'Loading…' : 'Refresh balances'}
+        </button>
+      </section>
+
+      {paymentMessage && <p role="status" className="payment-message">{paymentMessage}</p>}
+      {paymentActionError && <p role="alert" className="payment-message payment-message--error">{paymentActionError}</p>}
+
+      <PaymentActivity payments={payments} busy={paymentBusy} onAction={resolvePayment} />
+
+      {loading && !balance ? (
+        <section className="wallet-notice" role="status">Calculating your balances…</section>
+      ) : error ? (
+        <section className="wallet-notice" role="alert">
+          <strong>Couldn't load your balances.</strong>
+          <p>{error}</p>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => setRefreshVersion(version => version + 1)}
+          >
+            Try again
+          </button>
+        </section>
+      ) : balance && (
+        <>
+          <section className="wallet-summary" aria-label="Overall balances">
+            <article className="wallet-metric wallet-metric--positive">
+              <span>You are owed</span>
+              <strong>{formatCents(balance.owedToYouCents)}</strong>
+            </article>
+            <article className="wallet-metric wallet-metric--negative">
+              <span>You owe</span>
+              <strong>{formatCents(balance.youOweCents)}</strong>
+            </article>
+            <article className="wallet-metric wallet-metric--net">
+              <span>Net balance</span>
+              <strong>{signedBalance(balance.netCents)}</strong>
+              <small>{BigInt(balance.netCents) > 0n
+                ? 'Overall, you are owed more'
+                : BigInt(balance.netCents) < 0n
+                  ? 'Overall, you owe more'
+                  : 'Overall balances offset'}</small>
+            </article>
+          </section>
+
+          <section className="wallet-people">
+            <div className="section-heading">
+              <h2>Outstanding balances</h2>
+              <span className="event-count">
+                {sections.openEvents.length} {sections.openEvents.length === 1 ? 'event' : 'events'}
+              </span>
+            </div>
+
+            {sections.openPeople.length === 0 ? (
+              <div className="empty-state">
+                <div className="empty-icon" aria-hidden="true"><Icon name="wallet" size={30} /></div>
+                <h3>No outstanding shared debts</h3>
+                <p>New shared expenses and unpaid balances will appear here.</p>
+              </div>
+            ) : (
+              <div className="wallet-people-list">
+                {sections.openPeople.map(person => {
+                  const net = BigInt(person.netCents)
+                  const events = groupBalanceEvents(person.breakdown)
+
+                  return (
+                    <details className="wallet-person" key={person.userId}>
+                      <summary className="wallet-person-summary">
+                        <span className="wallet-person-name">
+                          <Avatar name={person.name} />
+                          <span className="wallet-person-info">
+                            <strong>{person.name}</strong>
+                            <small>{events.length} {events.length === 1 ? 'event' : 'events'} · {person.breakdown.length} {person.breakdown.length === 1 ? 'record' : 'records'}</small>
+                          </span>
+                        </span>
+                        <span className={`wallet-amount wallet-amount--${balanceTone(net)}`}>
+                          {net > 0n ? `Owes you ${formatCents(net)}`
+                            : net < 0n ? `You owe ${formatCents(net)}` : 'Even'}
+                        </span>
+                      </summary>
+
+                      <div className="wallet-person-detail">
+                        {events.map(event => (
+                          <section className="wallet-event" key={event.id} aria-label={event.name}>
+                            <div className="wallet-event-heading">
+                              <h3><Icon name="calendar" size={16} /> {event.name}</h3>
+                              <strong className={`wallet-amount wallet-amount--${balanceTone(event.net)}`}>
+                                {signedBalance(event.net)}
+                              </strong>
+                            </div>
+                            {event.expenses.map(item => (
+                              <div className="wallet-expense-row" key={item.expenseId}>
+                                <div>
+                                  <span>{item.description || 'Expense'}</span>
+                                  <small>{breakdownLabel(item)}</small>
+                                </div>
+                                <strong>{signedBalance(item.signedCents)}</strong>
+                              </div>
+                            ))}
+                            {pendingPaymentFor(payments.records, event.id, person.userId) ? (
+                              <p className="payment-inline-status">A payment is awaiting confirmation.</p>
+                            ) : event.net < 0n ? (
+                              <div className="payment-event-action">
+                                <button
+                                  className="secondary-button"
+                                  type="button"
+                                  disabled={paymentBusy || loading || !payments.records || !!payments.error}
+                                  onClick={() => recordPayment(person, event)}
+                                >
+                                  Mark {formatCents(event.net)} as paid
+                                </button>
+                              </div>
+                            ) : null}
+                            <div className="closed-event-actions">
+                              <button className="secondary-button" type="button" onClick={() => onViewEvent(event.id)}>
+                                View event <Icon name="calendar" size={16} />
+                              </button>
+                            </div>
+                          </section>
+                        ))}
+                        <div className="wallet-person-total">
+                          <strong>Net with {person.name}</strong>
+                          <strong>{signedBalance(net)}</strong>
+                        </div>
+                      </div>
+                    </details>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+          <ClosedEvents
+            events={sections.closedEvents}
+            peopleByEvent={sections.closedPeopleByEvent}
+            onViewEvent={onViewEvent}
+          />
+
+          <p className="wallet-note">
+            Balances include confirmed payments. To record an external payment, expand a person and choose the specific event you paid for. Pending or disputed payments do not change the balance.
+          </p>
+        </>
+      )}
+    </main>
+  )
+}
+
+function EventBalances({ eventId, expenses, onRefreshExpenses, paymentSignature }) {
   const [balance, setBalance] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -658,14 +1280,8 @@ function EventBalances({ eventId, expenses, onRefreshExpenses }) {
         }
 
         const data = await response.json()
-        // Check the expected API shape, so malformed data cannot look like $0.
-        if (!Array.isArray(data.balances) ||
-            ![data.netCents, data.owedToYouCents, data.youOweCents]
-              .every(value => typeof value === 'string' && /^-?\d+$/.test(value)) ||
-            !data.balances.every(person =>
-              typeof person.netCents === 'string' && /^-?\d+$/.test(person.netCents) &&
-              Array.isArray(person.breakdown) && person.breakdown.every(item =>
-                typeof item.signedCents === 'string' && /^-?\d+$/.test(item.signedCents)))) {
+        // Validate the response before formatting any amount.
+        if (!isBalanceResponse(data)) {
           throw new Error('Unexpected balance response.')
         }
 
@@ -679,7 +1295,7 @@ function EventBalances({ eventId, expenses, onRefreshExpenses }) {
 
     loadBalances()
     return () => controller.abort()
-  }, [eventId, expenses, refreshVersion])
+  }, [eventId, expenses, refreshVersion, paymentSignature])
 
   const rowStyle = { display: 'flex', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }
 
@@ -687,6 +1303,9 @@ function EventBalances({ eventId, expenses, onRefreshExpenses }) {
     <section className="invited-section" style={{ marginTop: '16px' }} aria-label="Your event balances">
       <div style={{ ...rowStyle, alignItems: 'center', marginBottom: '10px' }}>
         <p className="invited-label" style={{ margin: 0 }}>Your balances</p>
+        {!loading && !error && balance?.eventSummaries?.[0]?.status === 'CLOSED' && (
+          <span className="event-settled-label"><Icon name="check" size={14} /> Settled for you</span>
+        )}
         <button
           className="secondary-button"
           type="button"
@@ -747,7 +1366,7 @@ function EventBalances({ eventId, expenses, onRefreshExpenses }) {
                           <span style={{ overflowWrap: 'anywhere' }}>
                             {item.description}
                             <small style={{ display: 'block' }}>
-                              {BigInt(item.signedCents) > 0n ? 'They owe you' : 'You owe them'}
+                              {breakdownLabel(item)}
                             </small>
                           </span>
                           <strong>{BigInt(item.signedCents) > 0n ? '+' : '−'}{formatCents(item.signedCents)}</strong>
@@ -770,13 +1389,162 @@ function EventBalances({ eventId, expenses, onRefreshExpenses }) {
 }
 
 
+// Date filtering is based on local calendar dates, not UTC timestamps.
+function eventDateKey(date) {
+  if (!date || Number.isNaN(date.getTime())) return ''
+  return [String(date.getFullYear()).padStart(4, '0'),
+    String(date.getMonth() + 1).padStart(2, '0'),
+    String(date.getDate()).padStart(2, '0')].join('-')
+}
+
+function organizeEvents(events, summaries, sortMode, dateFilter, today = new Date()) {
+  const todayKey = eventDateKey(today)
+  const closedIds = new Set((summaries || [])
+    .filter(summary => summary.status === 'CLOSED')
+    .map(summary => summary.eventId))
+
+  const filtered = events.filter(event => {
+    if (dateFilter === 'all') return true
+    const day = eventDateKey(parseEventDate(event.date))
+    if (!day) return false
+    if (dateFilter === 'today') return day === todayKey
+    if (dateFilter === 'upcoming') return day >= todayKey
+    if (dateFilter === 'past') return day < todayKey
+    return true
+  })
+
+  const byName = (a, b) =>
+    String(a.name || '').localeCompare(String(b.name || ''), undefined, {
+      sensitivity: 'base', numeric: true
+    })
+  const byDate = (a, b, descending) => {
+    const aDay = eventDateKey(parseEventDate(a.date))
+    const bDay = eventDateKey(parseEventDate(b.date))
+    // Missing dates always sort last.
+    if (!aDay || !bDay) return aDay ? -1 : bDay ? 1 : 0
+    const compare = `${aDay}T${a.time || ''}`.localeCompare(`${bDay}T${b.time || ''}`)
+    return descending ? -compare : compare
+  }
+
+  filtered.sort((a, b) => {
+    let order
+    if (sortMode === 'name-asc' || sortMode === 'name-desc') {
+      order = byName(a, b) * (sortMode === 'name-desc' ? -1 : 1) || byDate(a, b, false)
+    } else {
+      order = byDate(a, b, sortMode === 'date-desc') || byName(a, b)
+    }
+    return order || String(a.id).localeCompare(String(b.id))
+  })
+
+  return {
+    active: filtered.filter(event => !closedIds.has(event.id)),
+    settled: filtered.filter(event => closedIds.has(event.id))
+  }
+}
+
+function EventListControls({
+  sortMode, setSortMode, statusFilter, onStatusChange, dateFilter, setDateFilter
+}) {
+  return (
+    <div className="event-list-controls" role="group" aria-label="Event filters and sorting">
+      <label className="event-list-control">
+        <span>Show</span>
+        <select value={statusFilter} onChange={event => onStatusChange(event.target.value)}>
+          <option value="all">All events</option>
+          <option value="active">Active only</option>
+          <option value="settled">Settled only</option>
+        </select>
+      </label>
+      <label className="event-list-control">
+        <span>Date</span>
+        <select value={dateFilter} onChange={event => setDateFilter(event.target.value)}>
+          <option value="all">Any date</option>
+          <option value="today">Today</option>
+          <option value="upcoming">Today and upcoming</option>
+          <option value="past">Past dates</option>
+        </select>
+      </label>
+      <label className="event-list-control">
+        <span>Sort by</span>
+        <select value={sortMode} onChange={event => setSortMode(event.target.value)}>
+          <option value="date-asc">Date: earliest first</option>
+          <option value="date-desc">Date: latest first</option>
+          <option value="name-asc">Name: A–Z</option>
+          <option value="name-desc">Name: Z–A</option>
+        </select>
+      </label>
+    </div>
+  )
+}
+
+// Reuse the same personal financial status that powers the Expenses dashboard.
+function useEventFinancialStatus(activeView, events, acceptedInvitations, eventExpenses, paymentSignature, userId) {
+  const [summaries, setSummaries] = useState(null)
+  const [statusError, setStatusError] = useState('')
+  const [refreshVersion, setRefreshVersion] = useState(0)
+
+  useEffect(() => {
+    if (activeView !== 'events') return
+    const controller = new AbortController()
+    let inFlight = false
+
+    async function refreshStatus() {
+      if (inFlight || controller.signal.aborted) return
+      inFlight = true
+      try {
+        const response = await fetch('http://localhost:8080/expenses/balances', {
+          credentials: 'include',
+          signal: controller.signal
+        })
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}))
+          throw new Error(body.error || `Unable to check event settlement status (${response.status}).`)
+        }
+        const data = await response.json()
+        if (!isBalanceResponse(data, true)) {
+          throw new Error('Unexpected settlement status response. Install Phase 6.5 backend first.')
+        }
+        if (!controller.signal.aborted) {
+          setSummaries(data.eventSummaries)
+          setStatusError('')
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          // Unknown status must never hide an event as "settled."
+          setSummaries(null)
+          setStatusError(error.message)
+        }
+      } finally {
+        inFlight = false
+      }
+    }
+
+    refreshStatus()
+    const timer = window.setInterval(refreshStatus, 15000)
+    window.addEventListener('focus', refreshStatus)
+    return () => {
+      controller.abort()
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refreshStatus)
+    }
+  }, [activeView, events, acceptedInvitations, eventExpenses, paymentSignature, userId, refreshVersion])
+
+  return { summaries, statusError, refresh: () => setRefreshVersion(version => version + 1) }
+}
+
 function App() {
+  const payments = usePaymentActivity()
 
   // Spring Boot API
   const API_URL = 'http://localhost:8080/events'
 
   const [showForm, setShowForm] = useState(false)
   const [activeView, setActiveView] = useState('events')
+  const [eventToReveal, setEventToReveal] = useState(null)
+  const [showSettledEvents, setShowSettledEvents] = useState(false)
+  const [eventSortMode, setEventSortMode] = useState('date-asc')
+  const [eventStatusFilter, setEventStatusFilter] = useState('all')
+  const [eventDateFilter, setEventDateFilter] = useState('all')
 
   const [eventName, setEventName] = useState('')
   const [eventDate, setEventDate] = useState('')
@@ -797,6 +1565,25 @@ function App() {
   const [currentUserId, setCurrentUserId] = useState(null)
   const [deletingExpenseId, setDeletingExpenseId] = useState(null)
   const [expenseActionError, setExpenseActionError] = useState({})
+
+  const financialStatus = useEventFinancialStatus(
+    activeView, events, acceptedInvitations, eventExpenses, payments.signature, currentUserId
+  )
+  const previousFinancialSummaries = useRef(null)
+
+  // If a new expense reopens a settled event (including from another browser),
+  // refresh the expense list alongside the returned card.
+  useEffect(() => {
+    if (!financialStatus.summaries) return
+    const previous = new Map((previousFinancialSummaries.current || []).map(summary => [summary.eventId, summary.status]))
+    previousFinancialSummaries.current = financialStatus.summaries
+    for (const summary of financialStatus.summaries) {
+      if (previous.get(summary.eventId) === 'CLOSED' && summary.status !== 'CLOSED') {
+        fetchEventExpenses(summary.eventId)
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [financialStatus.summaries])
 
   useEffect(() => {
     fetch('http://localhost:8080/auth/me', { credentials: 'include' })
@@ -874,10 +1661,12 @@ function App() {
       const data = await response.json()
 
       setEvents(data)
+      return Array.isArray(data) ? data : []
 
     } catch (error) {
 
       console.error('Error loading events:', error)
+      return []
 
     }
   }
@@ -897,16 +1686,17 @@ function App() {
 
       const data = await response.json()
 
-      setAcceptedInvitations(
-        (data || []).filter(
-          (invitation) => invitation.status === 'ACCEPTED'
-        )
+      const accepted = (data || []).filter(
+        invitation => invitation.status === 'ACCEPTED'
       )
+      setAcceptedInvitations(accepted)
+      return accepted
 
     } catch (error) {
 
       console.error('Error loading accepted invitations:', error)
       setAcceptedInvitations([])
+      return []
 
     }
   }
@@ -994,12 +1784,60 @@ function App() {
           (candidate) => candidate.id === event.id
         )
     )
-    .sort((a, b) => {
-      const aValue = `${a.date || ''}T${a.time || ''}`
-      const bValue = `${b.date || ''}T${b.time || ''}`
-      return aValue.localeCompare(bValue)
-    })
 
+
+  const eventGroups = organizeEvents(
+    yourEvents, financialStatus.summaries, eventSortMode, eventDateFilter
+  )
+  const showActiveGroup = eventStatusFilter !== 'settled'
+  const showSettledGroup = eventStatusFilter !== 'active'
+
+  function changeEventStatusFilter(value) {
+    setEventStatusFilter(value)
+    if (value === 'settled') setShowSettledEvents(true)
+  }
+
+  async function openFinancialEvent(eventId, knownSettled = false) {
+    if (!yourEvents.some(event => event.id === eventId)) {
+      const [hosted, accepted] = await Promise.all([fetchEvents(), fetchAcceptedInvitations()])
+      const exists = hosted.some(event => event.id === eventId) ||
+        accepted.some(invitation => invitation.event?.id === eventId)
+      if (!exists) {
+        window.alert('This event is no longer available in your Events list. Refresh and try again.')
+        return
+      }
+    }
+
+    // A dashboard link must reveal the event even if an earlier filter hid it.
+    setEventStatusFilter('all')
+    setEventDateFilter('all')
+    if (knownSettled) setShowSettledEvents(true)
+    fetchEventExpenses(eventId)
+    fetchEventRsvps(eventId)
+    setEventToReveal(eventId)
+    setActiveView('events')
+  }
+
+  useEffect(() => {
+    if (activeView !== 'events' || !eventToReveal) return
+
+    const isSettled = financialStatus.summaries?.some(
+      summary => summary.eventId === eventToReveal && summary.status === 'CLOSED'
+    )
+    if (isSettled && !showSettledEvents) {
+      setShowSettledEvents(true)
+      return
+    }
+
+    const card = document.getElementById(`hangout-event-${eventToReveal}`)
+    if (card) {
+      card.focus({ preventScroll: true })
+      card.scrollIntoView({ block: 'start', behavior: 'auto' })
+    } else {
+      window.alert('The event could not be opened. Refresh the Events list and try again.')
+    }
+    setEventToReveal(null)
+  }, [activeView, eventToReveal, showSettledEvents, financialStatus.summaries])
 
   // ==========================================
   // UI ONLY: modal behavior (Esc closes, page doesn't scroll behind it)
@@ -1222,7 +2060,8 @@ function App() {
     )
 
       if (!response.ok) {
-        throw new Error('Failed to delete event')
+        const body = await response.json().catch(() => ({}))
+        throw new Error(body.error || 'Failed to delete event')
       }
 
       setEvents(
@@ -1235,6 +2074,7 @@ function App() {
     } catch (error) {
 
       console.error('Error deleting event:', error)
+      window.alert(error.message)
 
     }
   }
@@ -1541,6 +2381,241 @@ function App() {
     }
   }
 
+  function renderEventCard(event, isSettled = false) {
+    const date = parseEventDate(event.date)
+    const when = date ? whenLabel(date) : null
+
+    return (
+
+    <article
+      className={isSettled ? "event-card settled-event-card" : "event-card"}
+      key={event.id}
+      id={`hangout-event-${event.id}`}
+      tabIndex={-1}
+    >
+
+      <div className="event-card-top">
+
+        {date && (
+          <div className="date-badge" aria-hidden="true">
+            <span className="date-badge-month">
+              {date.toLocaleDateString([], { month: 'short' })}
+            </span>
+            <span className="date-badge-day">
+              {date.getDate()}
+            </span>
+          </div>
+        )}
+
+        <div className="event-card-main">
+
+          <h3>{event.name}</h3>
+
+          <div className="event-meta">
+
+            <span className="meta-row">
+              <Icon name="calendar" size={16} />
+              {date ? formatLongDate(date) : event.date}
+            </span>
+
+            <span className="meta-row">
+              <Icon name="clock" size={16} />
+              {formatTime(event.time)}
+            </span>
+
+          </div>
+
+        </div>
+
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+          <span className={event.participation === 'HOSTING' ? 'when-pill is-soon' : 'when-pill'}>
+            {event.participation === 'HOSTING' ? 'Hosting' : 'Going'}
+          </span>
+
+          {isSettled && (
+            <span className="event-settled-label">
+              <Icon name="check" size={14} /> Settled for you
+            </span>
+          )}
+
+          {when && (
+            <span
+              className={
+                when.soon
+                  ? 'when-pill is-soon'
+                  : 'when-pill'
+              }
+            >
+              {when.text}
+            </span>
+          )}
+        </div>
+
+      </div>
+
+
+      <div className="invited-section">
+
+        <p className="invited-label">
+          Who's coming
+        </p>
+
+        <div className="friend-list">
+
+          <span className="friend-chip">
+            <Avatar
+              name={
+                event.participation === 'HOSTING'
+                  ? 'You'
+                  : event.host?.name || event.host?.email || 'Host'
+              }
+            />
+            {event.participation === 'HOSTING'
+              ? 'You — Host'
+              : `${event.host?.name || event.host?.email || 'Host'} — Host`}
+          </span>
+
+          {(eventRsvps[event.id] || []).map((rsvp) => {
+
+            const guestName =
+              rsvp.user?.name ||
+              rsvp.user?.email ||
+              'Hangout user'
+
+            const statusLabel =
+              rsvp.status === 'ACCEPTED'
+                ? 'Going'
+                : rsvp.status === 'DECLINED'
+                  ? 'Declined'
+                  : 'Pending'
+
+            return (
+              <span
+                className="friend-chip"
+                key={rsvp.invitationId}
+              >
+                <Avatar name={guestName} />
+                {guestName} — {statusLabel}
+              </span>
+            )
+          })}
+
+        </div>
+
+      </div>
+
+      <div
+        className="invited-section"
+        style={{ marginTop: '16px' }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            marginBottom: '10px'
+          }}
+        >
+          <p className="invited-label" style={{ margin: 0 }}>
+            Expenses
+          </p>
+
+          <strong>
+            {eventExpenses[event.id] ? formatCents((eventExpenses[event.id] || []).reduce(
+              (total, expense) => total + BigInt(amountToCents(expense.amount) ?? 0),
+              0n
+            )) : '—'}
+          </strong>
+        </div>
+
+        {expenseLoadError[event.id] && (
+          <p role="alert">{expenseLoadError[event.id]}. Refresh to try again.</p>
+        )}
+        {!eventExpenses[event.id] ? (
+          !expenseLoadError[event.id] && <p role="status" className="invited-empty">Loading expenses...</p>
+        ) : eventExpenses[event.id].length === 0 ? (
+          <p className="invited-empty">
+            No expenses added yet.
+          </p>
+        ) : (
+          <div style={{ display: 'grid', gap: '8px' }}>
+            {(eventExpenses[event.id] || []).map((expense) => (
+              <div key={expense.id} style={{ border: '1px solid var(--border, #e5e7eb)', borderRadius: '12px', padding: '12px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px' }}>
+                  <strong>{expense.description}</strong>
+                  <strong>{formatCents(amountToCents(expense.amount) ?? 0)}</strong>
+                </div>
+                <p style={{ margin: '6px 0' }}>Paid by {expenseMemberName(event, expense.paidByUserId)}</p>
+                {splitExpense(expense.amount, expense.participantUserIds).map(share => (
+                  <div key={share.id} style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+                    <span>{expenseMemberName(event, share.id)}</span>
+                    <span>{formatCents(share.cents)}</span>
+                  </div>
+                ))}
+                {(event.participation === 'HOSTING' || (currentUserId && currentUserId === expense.createdByUserId)) && (
+                  <button className="danger-button" type="button" style={{ marginTop: '8px' }} disabled={!!deletingExpenseId} onClick={() => deleteExpense(event.id, expense)}>
+                    <Icon name="trash" size={16} /> {deletingExpenseId === expense.id ? 'Deleting...' : 'Delete expense'}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {expenseActionError[event.id] && <p role="alert">{expenseActionError[event.id]}</p>}
+        <button
+          className="secondary-button"
+          type="button"
+          disabled={!eventRsvps[event.id]}
+          onClick={() => openExpenseForm(event)}
+          style={{ marginTop: '12px' }}
+        >
+          <Icon name="plus" size={16} />
+          Add Expense
+        </button>
+      </div>
+
+      {event.participation === 'HOSTING' && (
+        <div className="event-actions">
+
+          <button
+            className="secondary-button"
+            onClick={() =>
+              startEditEvent(event)
+            }
+            aria-label={`Edit ${event.name}`}
+          >
+            <Icon name="edit" size={16} />
+            Edit
+          </button>
+
+          <button
+            className="danger-button"
+            onClick={() =>
+              deleteEvent(event.id)
+            }
+            aria-label={`Delete ${event.name}`}
+          >
+            <Icon name="trash" size={16} />
+            Delete
+          </button>
+
+        </div>
+      )}
+
+      <EventBalances
+        eventId={event.id}
+        expenses={eventExpenses[event.id]}
+        onRefreshExpenses={() => fetchEventExpenses(event.id)}
+        paymentSignature={payments.signature}
+      />
+
+    </article>
+
+    )
+  }
+
   const expenseMembers = expenseEvent ? getExpenseMembers(expenseEvent) : []
   const expenseShares = splitExpense(expenseAmount, expenseParticipantIds)
 
@@ -1586,11 +2661,16 @@ function App() {
             <Icon name="mail" />
             Invitations
           </button>
-          <span className="nav-link" aria-disabled="true">
+          <button
+            type="button"
+            className="nav-link payment-nav"
+            onClick={() => setActiveView('expenses')}
+            aria-current={activeView === 'expenses' ? 'page' : undefined}
+          >
             <Icon name="wallet" />
             Expenses
-            <span className="soon">Soon</span>
-          </span>
+            {payments.pendingIncoming > 0 && <span className="payment-badge" aria-label={`${payments.pendingIncoming} incoming payments to confirm`}>{payments.pendingIncoming > 99 ? '99+' : payments.pendingIncoming}</span>}
+          </button>
         </div>
 
         <div className="nav-actions">
@@ -1822,285 +2902,108 @@ function App() {
 
         {/* EVENTS */}
         <section aria-labelledby="events-title">
-
           <div className="section-heading">
-
             <h2 id="events-title">Your events</h2>
-
             <span className="event-count">
-              {yourEvents.length}
-              {yourEvents.length === 1 ? ' event' : ' events'}
+              {yourEvents.length} {yourEvents.length === 1 ? 'event' : 'events'}
             </span>
-
           </div>
 
+          <EventListControls
+            sortMode={eventSortMode}
+            setSortMode={setEventSortMode}
+            statusFilter={eventStatusFilter}
+            onStatusChange={changeEventStatusFilter}
+            dateFilter={eventDateFilter}
+            setDateFilter={setEventDateFilter}
+          />
+
+          {financialStatus.statusError ? (
+            <div className="event-status-notice" role="alert">
+              <span>Couldn't verify settlement status. Events with unknown status remain active. {financialStatus.statusError}</span>
+              <button type="button" className="secondary-button" onClick={financialStatus.refresh}>Retry</button>
+            </div>
+          ) : !financialStatus.summaries ? (
+            <p className="event-status-notice" role="status">Checking settlement status…</p>
+          ) : null}
 
           {yourEvents.length === 0 ? (
-
             <div className="empty-state">
-
-              <div className="empty-icon" aria-hidden="true">
-                <Icon name="calendar" size={32} />
-              </div>
-
+              <div className="empty-icon" aria-hidden="true"><Icon name="calendar" size={32} /></div>
               <h3>No events yet</h3>
-
-              <p>
-                Create your first event and start making plans.
-              </p>
-
+              <p>Create your first event and start making plans.</p>
               {!showForm && (
-                <button
-                  className="primary-button"
-                  onClick={openCreateForm}
-                >
-                  <Icon name="plus" />
-                  Create your first event
+                <button className="primary-button" onClick={openCreateForm}>
+                  <Icon name="plus" /> Create your first event
                 </button>
               )}
-
             </div>
-
           ) : (
-
-            <div className="events-grid">
-
-              {yourEvents.map((event) => {
-
-                const date = parseEventDate(event.date)
-                const when = date ? whenLabel(date) : null
-
-                return (
-
-                <article
-                  className="event-card"
-                  key={event.id}
-                >
-
-                  <div className="event-card-top">
-
-                    {date && (
-                      <div className="date-badge" aria-hidden="true">
-                        <span className="date-badge-month">
-                          {date.toLocaleDateString([], { month: 'short' })}
-                        </span>
-                        <span className="date-badge-day">
-                          {date.getDate()}
-                        </span>
-                      </div>
-                    )}
-
-                    <div className="event-card-main">
-
-                      <h3>{event.name}</h3>
-
-                      <div className="event-meta">
-
-                        <span className="meta-row">
-                          <Icon name="calendar" size={16} />
-                          {date ? formatLongDate(date) : event.date}
-                        </span>
-
-                        <span className="meta-row">
-                          <Icon name="clock" size={16} />
-                          {formatTime(event.time)}
-                        </span>
-
-                      </div>
-
-                    </div>
-
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                      <span className={event.participation === 'HOSTING' ? 'when-pill is-soon' : 'when-pill'}>
-                        {event.participation === 'HOSTING' ? 'Hosting' : 'Going'}
-                      </span>
-
-                      {when && (
-                        <span
-                          className={
-                            when.soon
-                              ? 'when-pill is-soon'
-                              : 'when-pill'
-                          }
-                        >
-                          {when.text}
-                        </span>
-                      )}
-                    </div>
-
+            <>
+              {showActiveGroup && (
+                <section className="event-list-group" aria-labelledby="active-events-title">
+                  <div className="section-heading">
+                    <h3 id="active-events-title">Active events</h3>
+                    <span className="event-count">{eventGroups.active.length}</span>
                   </div>
-
-
-                  <div className="invited-section">
-
-                    <p className="invited-label">
-                      Who's coming
-                    </p>
-
-                    <div className="friend-list">
-
-                      <span className="friend-chip">
-                        <Avatar
-                          name={
-                            event.participation === 'HOSTING'
-                              ? 'You'
-                              : event.host?.name || event.host?.email || 'Host'
-                          }
-                        />
-                        {event.participation === 'HOSTING'
-                          ? 'You — Host'
-                          : `${event.host?.name || event.host?.email || 'Host'} — Host`}
-                      </span>
-
-                      {(eventRsvps[event.id] || []).map((rsvp) => {
-
-                        const guestName =
-                          rsvp.user?.name ||
-                          rsvp.user?.email ||
-                          'Hangout user'
-
-                        const statusLabel =
-                          rsvp.status === 'ACCEPTED'
-                            ? 'Going'
-                            : rsvp.status === 'DECLINED'
-                              ? 'Declined'
-                              : 'Pending'
-
-                        return (
-                          <span
-                            className="friend-chip"
-                            key={rsvp.invitationId}
-                          >
-                            <Avatar name={guestName} />
-                            {guestName} — {statusLabel}
-                          </span>
-                        )
-                      })}
-
+                  {eventGroups.active.length ? (
+                    <div className="events-grid">
+                      {eventGroups.active.map(event => renderEventCard(event))}
                     </div>
-
-                  </div>
-
-                  <div
-                    className="invited-section"
-                    style={{ marginTop: '16px' }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '12px',
-                        marginBottom: '10px'
-                      }}
-                    >
-                      <p className="invited-label" style={{ margin: 0 }}>
-                        Expenses
-                      </p>
-
-                      <strong>
-                        {eventExpenses[event.id] ? formatCents((eventExpenses[event.id] || []).reduce(
-                          (total, expense) => total + BigInt(amountToCents(expense.amount) ?? 0),
-                          0n
-                        )) : '—'}
-                      </strong>
-                    </div>
-
-                    {expenseLoadError[event.id] && (
-                      <p role="alert">{expenseLoadError[event.id]}. Refresh to try again.</p>
-                    )}
-                    {!eventExpenses[event.id] ? (
-                      !expenseLoadError[event.id] && <p role="status" className="invited-empty">Loading expenses...</p>
-                    ) : eventExpenses[event.id].length === 0 ? (
-                      <p className="invited-empty">
-                        No expenses added yet.
-                      </p>
-                    ) : (
-                      <div style={{ display: 'grid', gap: '8px' }}>
-                        {(eventExpenses[event.id] || []).map((expense) => (
-                          <div key={expense.id} style={{ border: '1px solid var(--border, #e5e7eb)', borderRadius: '12px', padding: '12px' }}>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px' }}>
-                              <strong>{expense.description}</strong>
-                              <strong>{formatCents(amountToCents(expense.amount) ?? 0)}</strong>
-                            </div>
-                            <p style={{ margin: '6px 0' }}>Paid by {expenseMemberName(event, expense.paidByUserId)}</p>
-                            {splitExpense(expense.amount, expense.participantUserIds).map(share => (
-                              <div key={share.id} style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
-                                <span>{expenseMemberName(event, share.id)}</span>
-                                <span>{formatCents(share.cents)}</span>
-                              </div>
-                            ))}
-                            {(event.participation === 'HOSTING' || (currentUserId && currentUserId === expense.createdByUserId)) && (
-                              <button className="danger-button" type="button" style={{ marginTop: '8px' }} disabled={!!deletingExpenseId} onClick={() => deleteExpense(event.id, expense)}>
-                                <Icon name="trash" size={16} /> {deletingExpenseId === expense.id ? 'Deleting...' : 'Delete expense'}
-                              </button>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {expenseActionError[event.id] && <p role="alert">{expenseActionError[event.id]}</p>}
-                    <button
-                      className="secondary-button"
-                      type="button"
-                      disabled={!eventRsvps[event.id]}
-                      onClick={() => openExpenseForm(event)}
-                      style={{ marginTop: '12px' }}
-                    >
-                      <Icon name="plus" size={16} />
-                      Add Expense
-                    </button>
-                  </div>
-
-                  {event.participation === 'HOSTING' && (
-                    <div className="event-actions">
-
-                      <button
-                        className="secondary-button"
-                        onClick={() =>
-                          startEditEvent(event)
-                        }
-                        aria-label={`Edit ${event.name}`}
-                      >
-                        <Icon name="edit" size={16} />
-                        Edit
-                      </button>
-
-                      <button
-                        className="danger-button"
-                        onClick={() =>
-                          deleteEvent(event.id)
-                        }
-                        aria-label={`Delete ${event.name}`}
-                      >
-                        <Icon name="trash" size={16} />
-                        Delete
-                      </button>
-
-                    </div>
+                  ) : (
+                    <p className="event-list-empty">No active events match your filters.</p>
                   )}
+                </section>
+              )}
 
-                  <EventBalances
-                    eventId={event.id}
-                    expenses={eventExpenses[event.id]}
-                    onRefreshExpenses={() => fetchEventExpenses(event.id)}
-                  />
-
-                </article>
-
-                )
-              })}
-
-            </div>
-
+              {showSettledGroup && (
+                <section className="settled-events-section" aria-labelledby="settled-events-title">
+                  <div className="section-heading">
+                    <h3 id="settled-events-title">Settled events</h3>
+                    <span className="event-count">{eventGroups.settled.length}</span>
+                  </div>
+                  {eventGroups.settled.length ? (
+                    <>
+                      <button
+                        className="settled-events-toggle"
+                        type="button"
+                        aria-expanded={showSettledEvents}
+                        aria-controls="settled-event-content"
+                        onClick={() => setShowSettledEvents(open => !open)}
+                      >
+                        <span className="settled-events-toggle-label">
+                          <span className="settled-events-icon"><Icon name="check" size={20} /></span>
+                          <span>
+                            <strong>{showSettledEvents ? 'Hide' : 'Show'} {eventGroups.settled.length} settled {eventGroups.settled.length === 1 ? 'event' : 'events'}</strong>
+                            <small>Settled for you</small>
+                          </span>
+                        </span>
+                        <span className="settled-events-chevron" aria-hidden="true" />
+                      </button>
+                      <div id="settled-event-content" className="settled-event-content" hidden={!showSettledEvents}>
+                        {showSettledEvents && (
+                          <div className="events-grid">
+                            {eventGroups.settled.map(event => renderEventCard(event, true))}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <p className="event-list-empty">
+                      {financialStatus.summaries ? 'No settled events match your filters.' : 'Settlement status is not available yet.'}
+                    </p>
+                  )}
+                </section>
+              )}
+            </>
           )}
-
         </section>
 
       </main>
       ) : activeView === 'friends' ? (
         <FriendsPanel />
+      ) : activeView === 'expenses' ? (
+        <ExpenseDashboard payments={payments} onViewEvent={openFinancialEvent} />
       ) : (
         <InvitationsPanel />
       )}
@@ -2247,10 +3150,16 @@ function App() {
           <Icon name="plus" size={26} />
         </button>
 
-        <span className="tab" aria-disabled="true">
+        <button
+          type="button"
+          className="tab payment-nav"
+          onClick={() => setActiveView('expenses')}
+          aria-current={activeView === 'expenses' ? 'page' : undefined}
+        >
           <Icon name="wallet" size={22} />
           Expenses
-        </span>
+          {payments.pendingIncoming > 0 && <span className="payment-badge" aria-label={`${payments.pendingIncoming} incoming payments to confirm`}>{payments.pendingIncoming > 99 ? '99+' : payments.pendingIncoming}</span>}
+        </button>
       </nav>
 
     </div>

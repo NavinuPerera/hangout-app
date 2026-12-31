@@ -1,0 +1,598 @@
+/* Financial dashboard; scoped so the existing events and friends pages
+   keep their current layout. Uses the application's existing typography. */
+.wallet-page .wallet-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin: 0 0 28px;
+}
+
+.wallet-page .wallet-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  min-height: 132px;
+  padding: 20px;
+  border: 1px solid var(--border, #dce1e7);
+  border-radius: 16px;
+  background: var(--surface, transparent);
+}
+
+.wallet-page .wallet-metric > span {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.wallet-page .wallet-metric > strong {
+  font-size: clamp(1.5rem, 3.5vw, 2.15rem);
+  font-weight: 750;
+  letter-spacing: -0.035em;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.wallet-page .wallet-metric small {
+  font-size: 0.8rem;
+  opacity: 0.8;
+}
+
+.wallet-page .wallet-metric--positive {
+  background: #eaf6ef;
+  color: #175c39;
+  border-color: #cae8d7;
+}
+
+.wallet-page .wallet-metric--negative {
+  background: #fff0ef;
+  color: #942b2b;
+  border-color: #f2d1d1;
+}
+
+.wallet-page .wallet-person,
+.wallet-page .wallet-notice {
+  border: 1px solid var(--border, #dce1e7);
+  border-radius: 16px;
+  background: var(--surface, transparent);
+  min-width: 0;
+}
+
+.wallet-page .wallet-notice {
+  display: grid;
+  gap: 12px;
+  padding: 24px;
+  justify-items: start;
+}
+
+.wallet-page .wallet-notice p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.wallet-page .wallet-people-list {
+  display: grid;
+  gap: 12px;
+}
+
+.wallet-page .wallet-person-summary {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 18px;
+  cursor: pointer;
+  list-style: none;
+  border-radius: 16px;
+}
+
+.wallet-page .wallet-person-summary::-webkit-details-marker {
+  display: none;
+}
+
+.wallet-page .wallet-person-summary::after {
+  content: '';
+  display: block;
+  height: 7px;
+  width: 7px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(45deg);
+  flex-shrink: 0;
+  margin-right: 3px;
+  opacity: 0.65;
+}
+
+.wallet-page .wallet-person[open] > .wallet-person-summary::after {
+  transform: rotate(225deg);
+}
+
+.wallet-page .wallet-person-summary:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+
+.wallet-page .wallet-person-name {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.wallet-page .wallet-person-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.wallet-page .wallet-person-name small,
+.wallet-page .wallet-expense-row small {
+  display: block;
+  opacity: 0.75;
+  font-size: 0.8rem;
+}
+
+.wallet-page .wallet-amount {
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 0.9rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.wallet-page .wallet-amount--positive {
+  background: #eaf6ef;
+  color: #175c39;
+}
+
+.wallet-page .wallet-amount--negative {
+  background: #fff0ef;
+  color: #942b2b;
+}
+
+.wallet-page .wallet-person-detail {
+  padding: 0 18px 18px;
+  display: grid;
+  gap: 14px;
+}
+
+.wallet-page .wallet-event {
+  border: 1px solid var(--border, #dce1e7);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.wallet-page .wallet-event-heading,
+.wallet-page .wallet-expense-row,
+.wallet-page .wallet-person-total {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.wallet-page .wallet-event-heading h3 {
+  font-size: 0.95rem;
+  font-weight: 650;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.wallet-page .wallet-expense-row {
+  padding: 12px 0 0;
+  margin-top: 12px;
+  border-top: 1px solid var(--border, #dce1e7);
+  font-variant-numeric: tabular-nums;
+}
+
+.wallet-page .wallet-expense-row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.wallet-page .wallet-expense-row small {
+  margin-top: 3px;
+}
+
+.wallet-page .wallet-person-total {
+  padding: 4px 4px 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.wallet-page .wallet-note {
+  font-size: 0.85rem;
+  opacity: 0.8;
+  margin: 20px 0;
+}
+
+@media (max-width: 720px) {
+  .wallet-page .wallet-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .wallet-page .wallet-metric {
+    min-height: 104px;
+    padding: 14px;
+  }
+  .wallet-page .wallet-metric--net {
+    grid-column: 1 / -1;
+  }
+  .wallet-page .wallet-person-summary {
+    padding: 14px;
+    gap: 8px;
+  }
+  .wallet-page .wallet-person-summary .wallet-amount {
+    max-width: 48%;
+  }
+  .wallet-page .wallet-person-detail {
+    padding: 0 12px 12px;
+  }
+}
+
+/* Payment activity and the notification badge live alongside the wallet. */
+.payment-nav {
+  position: relative;
+}
+
+.payment-badge {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 10px;
+  background: #a52b2b;
+  color: #fff;
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.tabbar .payment-badge {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+}
+
+.wallet-page .payment-activity {
+  margin-bottom: 24px;
+}
+
+.wallet-page .payment-list {
+  display: grid;
+  gap: 10px;
+}
+
+.wallet-page .payment-record {
+  background: var(--surface, transparent);
+  border: 1px solid var(--border, #dce1e7);
+  border-radius: 12px;
+  padding: 14px;
+}
+
+.wallet-page .payment-record-top,
+.wallet-page .payment-status-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.wallet-page .payment-record-top > div {
+  min-width: 0;
+  flex: 1 1 200px;
+  overflow-wrap: anywhere;
+}
+
+.wallet-page .payment-record-top p {
+  margin: 3px 0;
+  font-size: 0.88rem;
+}
+
+.wallet-page .payment-record-top small {
+  opacity: 0.8;
+}
+
+.wallet-page .payment-record-amount {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.wallet-page .payment-status-row {
+  margin-top: 12px;
+  align-items: center;
+}
+
+.wallet-page .payment-status {
+  display: inline-block;
+  border-radius: 8px;
+  padding: 6px 9px;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.wallet-page .payment-status--pending {
+  background: #fff2d5;
+  color: #75510f;
+}
+
+.wallet-page .payment-status--confirmed {
+  background: #eaf6ef;
+  color: #175c39;
+}
+
+.wallet-page .payment-status--disputed {
+  background: #fff0ef;
+  color: #942b2b;
+}
+
+.wallet-page .payment-status--cancelled {
+  background: #e8ebef;
+  color: #434b56;
+}
+
+.wallet-page .payment-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.wallet-page .payment-history {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border, #dce1e7);
+}
+
+.wallet-page .payment-history > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.wallet-page .payment-history[open] > summary {
+  margin-bottom: 12px;
+}
+
+.wallet-page .payment-event-action {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+
+.wallet-page .payment-inline-status,
+.wallet-page .payment-message {
+  margin: 10px 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: #eaf6ef;
+  color: #175c39;
+  font-size: 0.9rem;
+}
+
+.wallet-page .payment-inline-status {
+  background: #fff2d5;
+  color: #75510f;
+}
+
+.wallet-page .payment-message--error {
+  background: #fff0ef;
+  color: #942b2b;
+}
+
+/* Personal financial closure and event status badges. */
+.wallet-page .wallet-closed {
+  margin-top: 28px;
+}
+
+.wallet-page .closed-explanation {
+  margin: 0 0 12px;
+}
+
+.wallet-page .closed-check {
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: #eaf6ef;
+  color: #175c39;
+}
+
+.wallet-page .closed-event-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.event-settled-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 8px;
+  padding: 5px 8px;
+  background: #eaf6ef;
+  color: #175c39;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.event-card[id^="hangout-event-"] {
+  scroll-margin-top: 90px;
+}
+
+.event-card[id^="hangout-event-"]:focus {
+  outline: 2px solid currentColor;
+  outline-offset: 4px;
+}
+
+/* Event list organization: the active cards stay at the top; settled cards
+   are mounted only when the user expands their section. */
+.event-list-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+  margin: 0 0 24px;
+}
+
+.event-list-control {
+  display: flex;
+  flex: 1 1 150px;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 250px;
+}
+
+.event-list-control > span {
+  font-size: 0.8rem;
+  font-weight: 650;
+}
+
+.event-list-control > select {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 42px;
+  padding: 8px 10px;
+  border: 1px solid var(--border, #dce1e7);
+  border-radius: 10px;
+  background: var(--surface, #fff);
+  color: inherit;
+  font: inherit;
+}
+
+.event-list-control > select:focus-visible,
+.settled-events-toggle:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+
+.event-list-group > .section-heading,
+.settled-events-section > .section-heading {
+  margin-bottom: 12px;
+}
+
+.event-list-group h3,
+.settled-events-section h3 {
+  margin: 0;
+}
+
+.event-list-empty {
+  border: 1px dashed var(--border, #dce1e7);
+  border-radius: 12px;
+  padding: 16px;
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.event-status-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin: 0 0 20px;
+  padding: 12px;
+  border: 1px solid var(--border, #dce1e7);
+  border-radius: 10px;
+  font-size: 0.85rem;
+}
+
+.event-status-notice > span {
+  flex: 1 1 220px;
+  overflow-wrap: anywhere;
+}
+
+.settled-events-section {
+  margin-top: 30px;
+}
+
+.settled-events-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  text-align: left;
+  gap: 12px;
+  width: 100%;
+  padding: 16px;
+  border: 1px solid var(--border, #dce1e7);
+  border-radius: 14px;
+  background: var(--surface, transparent);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.settled-events-toggle-label {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.settled-events-toggle-label small {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.8rem;
+  opacity: 0.8;
+}
+
+.settled-events-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 38px;
+  height: 38px;
+  background: #eaf6ef;
+  color: #175c39;
+  border-radius: 50%;
+}
+
+.settled-events-chevron {
+  flex: 0 0 8px;
+  height: 8px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  margin: 0 4px 4px 0;
+  transform: rotate(45deg);
+}
+
+.settled-events-toggle[aria-expanded="true"] .settled-events-chevron {
+  transform: rotate(225deg);
+}
+
+.settled-event-content {
+  margin-top: 14px;
+}
+
+.settled-event-content[hidden] {
+  display: none;
+}
+
+@media (max-width: 540px) {
+  .event-list-controls {
+    gap: 10px;
+  }
+
+  .event-list-control {
+    max-width: none;
+    flex-basis: 125px;
+  }
+
+  .event-list-control:last-child {
+    flex-basis: 100%;
+  }
+}
