@@ -1,6 +1,8 @@
 package com.hangout.backend;
 
 import jakarta.servlet.http.HttpSession;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
@@ -10,6 +12,8 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,19 +34,25 @@ public class ExpenseController {
     private final EventInvitationRepository invitationRepository;
     private final UserRepository userRepository;
     private final ExpenseService expenseService;
+    private final SettlementRepository settlementRepository;
+    private final EntityManager entityManager;
 
     public ExpenseController(
             ExpenseRepository expenseRepository,
             EventRepository eventRepository,
             EventInvitationRepository invitationRepository,
             UserRepository userRepository,
-            ExpenseService expenseService) {
+            ExpenseService expenseService,
+            SettlementRepository settlementRepository,
+            EntityManager entityManager) {
 
         this.expenseRepository = expenseRepository;
         this.eventRepository = eventRepository;
         this.invitationRepository = invitationRepository;
         this.userRepository = userRepository;
         this.expenseService = expenseService;
+        this.settlementRepository = settlementRepository;
+        this.entityManager = entityManager;
     }
 
     @GetMapping("/event/{eventId}")
@@ -104,10 +114,61 @@ public class ExpenseController {
                 expenseRepository.findByEventIdOrderByCreatedAtDesc(eventId);
 
         return ResponseEntity.ok(
-                expenseService.calculateBalances(currentUserId, expenses));
+                expenseService.calculateBalances(
+                        currentUserId, expenses,
+                        Map.of(eventId, eventDisplayName(event))));
+    }
+
+    // Aggregate only events the logged-in user hosts or has accepted.
+    // Deduplicate event IDs before loading expenses.
+    @GetMapping("/balances")
+    @Transactional(readOnly = true)
+    public ResponseEntity<?> getPersonalBalances(HttpSession session) {
+
+        String currentUserId = getUserId(session);
+        if (currentUserId == null) {
+            return unauthorized();
+        }
+
+        Map<String, Event> accessibleEvents = new LinkedHashMap<>();
+
+        for (Event event : eventRepository.findByOwnerId(currentUserId)) {
+            accessibleEvents.put(event.getId(), event);
+        }
+
+        Set<String> acceptedEventIds = new HashSet<>();
+        for (EventInvitation invitation : invitationRepository.findByReceiverId(currentUserId)) {
+            if ("ACCEPTED".equalsIgnoreCase(invitation.getStatus())) {
+                acceptedEventIds.add(invitation.getEventId());
+            }
+        }
+
+        // findAllById skips stale invitations whose events no longer exist.
+        for (Event event : eventRepository.findAllById(acceptedEventIds)) {
+            accessibleEvents.putIfAbsent(event.getId(), event);
+        }
+
+        List<Expense> expenses = new ArrayList<>();
+        Map<String, String> eventNames = new HashMap<>();
+        for (Event event : accessibleEvents.values()) {
+            eventNames.put(event.getId(), eventDisplayName(event));
+            expenses.addAll(
+                    expenseRepository.findByEventIdOrderByCreatedAtDesc(event.getId()));
+        }
+
+        // Net debts with the same person across all accessible events,
+        // not just the sum of event-level "you owe" and "you are owed" totals.
+        return ResponseEntity.ok(
+                expenseService.calculateBalances(currentUserId, expenses, eventNames));
+    }
+
+    private String eventDisplayName(Event event) {
+        String name = event.getName();
+        return name == null || name.isBlank() ? "Unnamed event" : name;
     }
 
     @PostMapping("/event/{eventId}")
+    @Transactional
     public ResponseEntity<?> createExpense(
             @PathVariable String eventId,
             @RequestBody ExpenseRequest request,
@@ -119,7 +180,7 @@ public class ExpenseController {
             return unauthorized();
         }
 
-        Event event = eventRepository.findById(eventId).orElse(null);
+        Event event = entityManager.find(Event.class, eventId, LockModeType.PESSIMISTIC_WRITE);
 
         if (event == null) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
@@ -248,8 +309,7 @@ public class ExpenseController {
                     .body(Map.of("error", "Expense not found"));
         }
 
-        Event event =
-                eventRepository.findById(expense.getEventId()).orElse(null);
+        Event event = entityManager.find(Event.class, expense.getEventId(), LockModeType.PESSIMISTIC_WRITE);
 
         if (event == null) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
@@ -273,6 +333,14 @@ public class ExpenseController {
                             "error",
                             "Only the host or expense creator can delete this expense"
                     ));
+        }
+
+        // Keep the original accounting intact while a real-world payment
+        // is pending or confirmed. New expenses can still be added.
+        if (settlementRepository.existsByEventIdAndStatusIn(event.getId(),
+                List.of(Settlement.PENDING, Settlement.CONFIRMED))) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                    "error", "Expenses cannot be deleted while this event has pending or confirmed payments."));
         }
 
         expenseRepository.delete(expense);
