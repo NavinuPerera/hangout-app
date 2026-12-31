@@ -1,6 +1,8 @@
 package com.hangout.backend;
 
 import jakarta.servlet.http.HttpSession;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -21,15 +23,21 @@ public class EventController {
     private final EventRepository eventRepository;
     private final EventInvitationRepository invitationRepository;
     private final ExpenseRepository expenseRepository;
+    private final SettlementRepository settlementRepository;
+    private final EntityManager entityManager;
 
     public EventController(
             EventRepository eventRepository,
             EventInvitationRepository invitationRepository,
-            ExpenseRepository expenseRepository) {
+            ExpenseRepository expenseRepository,
+            SettlementRepository settlementRepository,
+            EntityManager entityManager) {
 
         this.eventRepository = eventRepository;
         this.invitationRepository = invitationRepository;
         this.expenseRepository = expenseRepository;
+        this.settlementRepository = settlementRepository;
+        this.entityManager = entityManager;
     }
 
     // ==========================================
@@ -139,17 +147,21 @@ public class EventController {
             return unauthorized();
         }
 
-        Event event = eventRepository
-                .findByIdAndOwnerId(id, userId)
-                .orElse(null);
+        Event event = entityManager.find(Event.class, id, LockModeType.PESSIMISTIC_WRITE);
 
-        if (event == null) {
+        if (event == null || !userId.equals(event.getOwnerId())) {
             return ResponseEntity
                     .status(HttpStatus.NOT_FOUND)
                     .body(Map.of(
                             "error",
                             "Event not found"
                     ));
+        }
+
+        // Do not destroy recorded payment history or leave orphan records.
+        if (settlementRepository.existsByEventId(id)) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                    "error", "This event has payment history and cannot be deleted."));
         }
 
         // Remove invitation rows before removing the event
