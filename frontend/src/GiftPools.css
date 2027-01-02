@@ -1,0 +1,236 @@
+.gift-page {
+  color: #f4f2ff;
+  color-scheme: dark;
+}
+
+.gift-page .gift-list {
+  display: grid;
+  gap: 16px;
+  margin-top: 28px;
+}
+
+.gift-page .gift-card {
+  background: #1c1a2b;
+  color: #f4f2ff;
+  border: 1px solid #363249;
+  border-radius: 18px;
+  padding: clamp(16px, 3vw, 26px);
+  display: grid;
+  gap: 14px;
+}
+
+.gift-page h1,
+.gift-page h2,
+.gift-page h3 {
+  color: #ffffff;
+}
+
+.gift-page .gift-card h2,
+.gift-page .gift-card h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.gift-page .gift-heading,
+.gift-page .gift-summary,
+.gift-page .gift-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.gift-page .gift-heading,
+.gift-page .gift-summary {
+  justify-content: space-between;
+}
+
+.gift-page .gift-actions {
+  justify-content: flex-end;
+}
+
+.gift-page .gift-muted {
+  color: #b9b5ce;
+  font-size: 0.9rem;
+  margin: 4px 0;
+}
+
+.gift-page .gift-status {
+  padding: 6px 12px;
+  border-radius: 20px;
+  background: #302650;
+  color: #c9b8ff;
+  font-size: 0.82rem;
+  font-weight: 650;
+}
+
+.gift-page .gift-status.gift-closed {
+  background: #253c33;
+  color: #9ce4be;
+}
+
+.gift-page .gift-total {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gift-page .gift-total strong {
+  color: #c2afff;
+  font-size: 1.9rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.gift-page .gift-total span,
+.gift-page .gift-summary {
+  color: #b9b5ce;
+}
+
+.gift-page .gift-progress {
+  width: 100%;
+  height: 12px;
+  accent-color: #9775fa;
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.gift-page .gift-progress::-webkit-progress-bar {
+  background: #363249;
+  border-radius: 10px;
+}
+
+.gift-page .gift-progress::-webkit-progress-value {
+  background: #9775fa;
+  border-radius: 10px;
+}
+
+.gift-page .gift-progress::-moz-progress-bar {
+  background: #9775fa;
+}
+
+.gift-page .gift-form,
+.gift-page .gift-contribute {
+  display: grid;
+  gap: 12px;
+}
+
+.gift-page .gift-form label,
+.gift-page .gift-contribute label {
+  display: grid;
+  gap: 6px;
+  color: #e8e5f5;
+  font-weight: 600;
+}
+
+.gift-page .gift-form input:not([type=checkbox]),
+.gift-page .gift-form select,
+.gift-page .gift-contribute input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 12px;
+  border: 1px solid #49445f;
+  border-radius: 9px;
+  background: #141320;
+  color: #ffffff;
+  font: inherit;
+}
+
+.gift-page input::placeholder {
+  color: #a29db7;
+}
+
+.gift-page input:focus,
+.gift-page select:focus,
+.gift-page button:focus-visible {
+  outline: 2px solid #9775fa;
+  outline-offset: 3px;
+}
+
+.gift-page .gift-form fieldset {
+  border: 1px solid #49445f;
+  border-radius: 10px;
+  padding: 12px;
+  min-width: 0;
+}
+
+.gift-page .gift-form legend {
+  color: #e8e5f5;
+}
+
+.gift-page .gift-form .gift-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.gift-page .gift-checkbox input {
+  width: 18px;
+  height: 18px;
+  accent-color: #9775fa;
+}
+
+.gift-page .gift-contribute {
+  grid-template-columns: 1fr auto;
+  align-items: end;
+}
+
+.gift-page .gift-record {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  padding: 12px 0;
+  border-top: 1px solid #363249;
+}
+
+.gift-page .gift-record > div:first-child {
+  display: grid;
+  min-width: 0;
+}
+
+.gift-page .gift-record-actions {
+  grid-column: 1 / -1;
+}
+
+.gift-page .gift-record strong {
+  color: #f4f2ff;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.gift-page .gift-members summary {
+  color: #d4c6ff;
+  cursor: pointer;
+}
+
+.gift-page .gift-error {
+  background: #45252d;
+  color: #ffb8bf;
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.gift-page .gift-success {
+  background: #203c32;
+  color: #a8ecc8;
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.gift-page button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+@media (max-width: 560px) {
+  .gift-page .gift-contribute {
+    grid-template-columns: 1fr;
+  }
+
+  .gift-page .gift-actions {
+    justify-content: flex-start;
+  }
+}

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import './App.css'
 import './ExpenseDashboard.css'
 import ExpenseForm, { StoredExpenseShares } from './ExpenseForm.jsx'
+import PartialPaymentForm from './PartialPaymentForm.jsx'
+import GiftPools from './GiftPools.jsx'
 
 // ==========================================
 // UI-ONLY HELPERS (display formatting + icons)
@@ -42,6 +44,12 @@ const ICONS = {
     <>
       <path d="M3 7h16a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z" />
       <path d="M3 7l2-3h12M16 14h.01" />
+    </>
+  ),
+  gift: (
+    <>
+      <rect x="3" y="8" width="18" height="4" rx="1" />
+      <path d="M5 12v8h14v-8M12 8v12M12 8C5 8 5 2 9 4c2 1 3 4 3 4s1-3 3-4c4-2 4 4-3 4" />
     </>
   ),
   mail: (
@@ -1025,7 +1033,7 @@ function ExpenseDashboard({ payments, onViewEvent }) {
   }, [refreshVersion, payments.signature])
 
   async function sendPaymentRequest(url, body, message) {
-    if (paymentBusy) return
+    if (paymentBusy) return false
     setPaymentBusy(true)
     setPaymentActionError('')
     setPaymentMessage('')
@@ -1039,8 +1047,10 @@ function ExpenseDashboard({ payments, onViewEvent }) {
       const result = await response.json().catch(() => ({}))
       if (!response.ok) throw new Error(result.error || 'Unable to update the payment.')
       setPaymentMessage(result.message || message)
+      return true
     } catch (err) {
       setPaymentActionError(err.message)
+      return false
     } finally {
       payments.refresh()
       setRefreshVersion(version => version + 1)
@@ -1048,14 +1058,15 @@ function ExpenseDashboard({ payments, onViewEvent }) {
     }
   }
 
-  function recordPayment(person, event) {
-    if (event.net >= 0n || pendingPaymentFor(payments.records, event.id, person.userId)) return
-    const amount = -event.net
+  async function recordPayment(person, event, amount) {
+    if (event.net >= 0n || amount <= 0n || amount > -event.net ||
+        pendingPaymentFor(payments.records, event.id, person.userId)) return false
+
     if (!window.confirm(
       `Have you already paid ${person.name} ${formatCents(amount)} for "${event.name}" outside Hangout? This only records the payment; no money is transferred.`
-    )) return
+    )) return false
 
-    sendPaymentRequest('http://localhost:8080/settlements', {
+    return sendPaymentRequest('http://localhost:8080/settlements', {
       eventId: event.id,
       recipientId: person.userId,
       amountCents: amount.toString()
@@ -1199,16 +1210,12 @@ function ExpenseDashboard({ payments, onViewEvent }) {
                             {pendingPaymentFor(payments.records, event.id, person.userId) ? (
                               <p className="payment-inline-status">A payment is awaiting confirmation.</p>
                             ) : event.net < 0n ? (
-                              <div className="payment-event-action">
-                                <button
-                                  className="secondary-button"
-                                  type="button"
-                                  disabled={paymentBusy || loading || !payments.records || !!payments.error}
-                                  onClick={() => recordPayment(person, event)}
-                                >
-                                  Mark {formatCents(event.net)} as paid
-                                </button>
-                              </div>
+                              <PartialPaymentForm
+                                outstandingCents={-event.net}
+                                disabled={paymentBusy || loading || !payments.records || !!payments.error}
+                                onRecord={amount => recordPayment(person, event, amount)}
+                                formatCents={formatCents}
+                              />
                             ) : null}
                             <div className="closed-event-actions">
                               <button className="secondary-button" type="button" onClick={() => onViewEvent(event.id)}>
@@ -2581,6 +2588,15 @@ function App() {
             Expenses
             {payments.pendingIncoming > 0 && <span className="payment-badge" aria-label={`${payments.pendingIncoming} incoming payments to confirm`}>{payments.pendingIncoming > 99 ? '99+' : payments.pendingIncoming}</span>}
           </button>
+          <button
+            type="button"
+            className="nav-link"
+            onClick={() => setActiveView('gifts')}
+            aria-current={activeView === 'gifts' ? 'page' : undefined}
+          >
+            <Icon name="gift" />
+            Gifts
+          </button>
         </div>
 
         <div className="nav-actions">
@@ -2912,6 +2928,8 @@ function App() {
       </main>
       ) : activeView === 'friends' ? (
         <FriendsPanel />
+      ) : activeView === 'gifts' ? (
+        <GiftPools currentUserId={currentUserId} />
       ) : activeView === 'expenses' ? (
         <ExpenseDashboard payments={payments} onViewEvent={openFinancialEvent} />
       ) : (
@@ -2965,14 +2983,12 @@ function App() {
 
         <button
           type="button"
-          className="tab tab-create"
-          onClick={() => {
-            setActiveView('events')
-            openCreateForm()
-          }}
-          aria-label="Create event"
+          className="tab"
+          onClick={() => setActiveView('gifts')}
+          aria-current={activeView === 'gifts' ? 'page' : undefined}
         >
-          <Icon name="plus" size={26} />
+          <Icon name="gift" size={22} />
+          Gifts
         </button>
 
         <button
