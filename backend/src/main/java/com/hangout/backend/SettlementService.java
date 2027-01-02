@@ -41,7 +41,7 @@ public class SettlementService {
         this.entityManager = entityManager;
     }
 
-    /** Record the full outstanding balance for one event and one person. */
+    /** Record a partial or full payment for one event and one person. */
     @Transactional
     public Settlement recordPayment(
             String payerId, String eventId, String recipientId, String requestedCents) {
@@ -92,8 +92,15 @@ public class SettlementService {
                 .mapToLong(person -> Long.parseLong(person.netCents()))
                 .findFirst().orElse(0L);
 
-        if (net >= 0 || amountCents != Math.negateExact(net)) {
-            throw error(HttpStatus.CONFLICT, "The outstanding balance changed. Refresh and check the current amount.");
+        if (net >= 0) {
+            throw error(HttpStatus.CONFLICT, "You do not owe this person for this event.");
+        }
+
+        // The amount may be smaller than the debt, but never larger.
+        // Comparing negative amounts avoids overflow when net is Long.MIN_VALUE.
+        if (net > -amountCents) {
+            throw error(HttpStatus.CONFLICT,
+                    "Payment exceeds your current outstanding balance. Refresh and try again.");
         }
 
         return settlementRepository.save(new Settlement(eventId, payerId, recipientId, amountCents));
