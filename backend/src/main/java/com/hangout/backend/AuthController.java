@@ -1,203 +1,212 @@
 package com.hangout.backend;
 
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
+import java.util.regex.Pattern;
 
 @RestController
 @RequestMapping("/auth")
-@CrossOrigin(origins = "http://localhost:5173", allowCredentials = "true")
+@CrossOrigin(origins = BrowserSecurityFilter.TRUSTED_ORIGIN, allowCredentials = "true")
 public class AuthController {
 
-    private final UserRepository userRepository;
-    private final BCryptPasswordEncoder passwordEncoder;
+    private static final int MIN_NEW_PASSWORD_LENGTH = 15;
+    private static final int MAX_BCRYPT_BYTES = 72;
+    private static final Pattern EMAIL_PATTERN =
+            Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
 
-    public AuthController(UserRepository userRepository) {
+    private final UserRepository userRepository;
+    private final AuthRateLimiter rateLimiter;
+    private final BCryptPasswordEncoder passwordEncoder;
+    private final String dummyPasswordHash;
+
+    public AuthController(UserRepository userRepository, AuthRateLimiter rateLimiter) {
         this.userRepository = userRepository;
+        this.rateLimiter = rateLimiter;
         this.passwordEncoder = new BCryptPasswordEncoder();
+
+        // Unknown users take a BCrypt comparison too. This reduces the
+        // timing difference between unknown email and incorrect password.
+        this.dummyPasswordHash = passwordEncoder.encode(UUID.randomUUID().toString());
     }
 
-    // =========================
     // REGISTER
-    // =========================
-
     @PostMapping("/register")
-    public ResponseEntity<?> register(@RequestBody RegisterRequest request) {
+    public ResponseEntity<?> register(@RequestBody(required = false) RegisterRequest request,
+                                      HttpServletRequest httpRequest) {
 
-        if (request.getName() == null ||
-                request.getName().isBlank() ||
-                request.getEmail() == null ||
-                request.getEmail().isBlank() ||
-                request.getPassword() == null ||
-                request.getPassword().isBlank()) {
+        // Use the actual connection address rather than trusting an arbitrary
+        // X-Forwarded-For header. Configure trusted proxies during deployment.
+        long wait = rateLimiter.register(httpRequest.getRemoteAddr());
+        if (wait > 0) return tooManyAttempts(wait);
 
-            return ResponseEntity
-                    .badRequest()
-                    .body(Map.of(
-                            "error",
-                            "Name, email and password are required"
-                    ));
+        if (request == null) return badRequest("Name, email and password are required");
+
+        String name = request.getName() == null ? "" : request.getName().trim();
+        String email = normalizeEmail(request.getEmail());
+        String password = request.getPassword();
+
+        if (name.isBlank() || name.length() > 100 || name.chars().anyMatch(Character::isISOControl)) {
+            return badRequest("Enter a name of 1–100 characters");
         }
 
-        String email = request.getEmail()
-                .trim()
-                .toLowerCase();
+        if (email == null) {
+            return badRequest("Enter a valid email address");
+        }
+
+        // Minimum length applies only to NEW registrations. Existing short
+        // passwords can still log in. Check bytes, not just characters,
+        // because BCrypt has a 72-byte limit.
+        if (!validBcryptInput(password)
+                || password.codePointCount(0, password.length()) < MIN_NEW_PASSWORD_LENGTH) {
+            return badRequest("Use at least 15 characters and no more than 72 UTF-8 bytes");
+        }
 
         if (userRepository.existsByEmail(email)) {
-
-            return ResponseEntity
-                    .status(HttpStatus.CONFLICT)
-                    .body(Map.of(
-                            "error",
-                            "An account with this email already exists"
-                    ));
+            return duplicateEmail();
         }
-
-        String passwordHash =
-                passwordEncoder.encode(request.getPassword());
 
         User user = new User();
-
-        user.setName(request.getName().trim());
+        user.setName(name);
         user.setEmail(email);
-        user.setPasswordHash(passwordHash);
+        user.setPasswordHash(passwordEncoder.encode(password));
         user.prepareNewUser();
 
-        User savedUser = userRepository.save(user);
-
-        Map<String, Object> response = new HashMap<>();
-
-        response.put("id", savedUser.getId());
-        response.put("name", savedUser.getName());
-        response.put("email", savedUser.getEmail());
-        response.put("createdAt", savedUser.getCreatedAt());
-
-        return ResponseEntity
-                .status(HttpStatus.CREATED)
-                .body(response);
+        try {
+            User savedUser = userRepository.saveAndFlush(user);
+            return ResponseEntity.status(HttpStatus.CREATED).body(publicUser(savedUser));
+        } catch (DataIntegrityViolationException exception) {
+            // The database unique constraint is the final protection
+            // when two registration requests arrive at the same time.
+            if (userRepository.existsByEmail(email)) return duplicateEmail();
+            throw exception;
+        }
     }
 
-    // =========================
     // LOGIN
-    // =========================
-
     @PostMapping("/login")
-    public ResponseEntity<?> login(
-            @RequestBody LoginRequest request,
-            HttpSession session) {
+    public ResponseEntity<?> login(@RequestBody(required = false) LoginRequest request,
+                                   HttpServletRequest httpRequest) {
 
-        if (request.getEmail() == null ||
-                request.getEmail().isBlank() ||
-                request.getPassword() == null ||
-                request.getPassword().isBlank()) {
+        String email = normalizeEmail(request == null ? null : request.getEmail());
+        String password = request == null ? null : request.getPassword();
 
-            return ResponseEntity
-                    .badRequest()
-                    .body(Map.of(
-                            "error",
-                            "Email and password are required"
-                    ));
+        long wait = rateLimiter.login(httpRequest.getRemoteAddr(), email);
+        if (wait > 0) return tooManyAttempts(wait);
+
+        if (email == null || !validBcryptInput(password)) {
+            return invalidCredentials();
         }
 
-        String email = request.getEmail()
-                .trim()
-                .toLowerCase();
+        User user = userRepository.findByEmail(email).orElse(null);
+        String hash = user == null ? dummyPasswordHash : user.getPasswordHash();
 
-        User user = userRepository
-                .findByEmail(email)
-                .orElse(null);
-
-        if (user == null ||
-                !passwordEncoder.matches(
-                        request.getPassword(),
-                        user.getPasswordHash())) {
-
-            return ResponseEntity
-                    .status(HttpStatus.UNAUTHORIZED)
-                    .body(Map.of(
-                            "error",
-                            "Invalid email or password"
-                    ));
+        boolean matches = passwordEncoder.matches(password, hash);
+        if (user == null || !matches) {
+            return invalidCredentials();
         }
 
-        // Remember the logged-in user
+        // Session fixation protection: discard the old anonymous or
+        // authenticated session, then issue a new authenticated session.
+        HttpSession previous = httpRequest.getSession(false);
+        if (previous != null) previous.invalidate();
+
+        HttpSession session = httpRequest.getSession(true);
         session.setAttribute("userId", user.getId());
 
-        Map<String, Object> response = new HashMap<>();
+        rateLimiter.loginSucceeded(email);
 
-        response.put("id", user.getId());
-        response.put("name", user.getName());
-        response.put("email", user.getEmail());
-        response.put("createdAt", user.getCreatedAt());
-
-        return ResponseEntity.ok(response);
+        return ResponseEntity.ok(publicUser(user));
     }
 
-    // =========================
     // CURRENT USER
-    // =========================
-
     @GetMapping("/me")
-    public ResponseEntity<?> getCurrentUser(HttpSession session) {
+    public ResponseEntity<?> getCurrentUser(HttpServletRequest httpRequest) {
 
-        String userId =
-                (String) session.getAttribute("userId");
+        HttpSession session = httpRequest.getSession(false);
+        if (session == null) return notLoggedIn();
 
-        if (userId == null) {
+        String userId = (String) session.getAttribute("userId");
+        if (userId == null) return notLoggedIn();
 
-            return ResponseEntity
-                    .status(HttpStatus.UNAUTHORIZED)
-                    .body(Map.of(
-                            "error",
-                            "Not logged in"
-                    ));
-        }
-
-        User user = userRepository
-                .findById(userId)
-                .orElse(null);
-
+        User user = userRepository.findById(userId).orElse(null);
         if (user == null) {
-
             session.invalidate();
-
-            return ResponseEntity
-                    .status(HttpStatus.UNAUTHORIZED)
-                    .body(Map.of(
-                            "error",
-                            "User not found"
-                    ));
+            return notLoggedIn();
         }
 
-        Map<String, Object> response = new HashMap<>();
+        return ResponseEntity.ok(publicUser(user));
+    }
 
+    // LOGOUT
+    @PostMapping("/logout")
+    public ResponseEntity<?> logout(HttpServletRequest httpRequest) {
+
+        HttpSession session = httpRequest.getSession(false);
+        if (session != null) session.invalidate();
+
+        // Logout is idempotent, and never creates an anonymous session.
+        return ResponseEntity.ok(Map.of("message", "Logged out successfully"));
+    }
+
+    // VALIDATION AND RESPONSES
+
+    static String normalizeEmail(String value) {
+        if (value == null || value.length() > 512) return null;
+        String email = value.trim().toLowerCase(Locale.ROOT);
+        if (email.length() > 254 || email.chars().anyMatch(Character::isISOControl)
+                || !EMAIL_PATTERN.matcher(email).matches()) return null;
+        return email;
+    }
+
+    static boolean validBcryptInput(String password) {
+        return password != null && !password.isBlank()
+                && password.length() <= MAX_BCRYPT_BYTES
+                && password.getBytes(StandardCharsets.UTF_8).length <= MAX_BCRYPT_BYTES;
+    }
+
+    private Map<String, Object> publicUser(User user) {
+        Map<String, Object> response = new HashMap<>();
         response.put("id", user.getId());
         response.put("name", user.getName());
         response.put("email", user.getEmail());
         response.put("createdAt", user.getCreatedAt());
-
-        return ResponseEntity.ok(response);
+        return response;
     }
 
-    // =========================
-    // LOGOUT
-    // =========================
+    private ResponseEntity<?> badRequest(String message) {
+        return ResponseEntity.badRequest().body(Map.of("error", message));
+    }
 
-    @PostMapping("/logout")
-    public ResponseEntity<?> logout(HttpSession session) {
+    private ResponseEntity<?> duplicateEmail() {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(Map.of("error", "An account with this email already exists"));
+    }
 
-        session.invalidate();
+    private ResponseEntity<?> invalidCredentials() {
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                .body(Map.of("error", "Invalid email or password"));
+    }
 
-        return ResponseEntity.ok(
-                Map.of(
-                        "message",
-                        "Logged out successfully"
-                )
-        );
+    private ResponseEntity<?> notLoggedIn() {
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                .body(Map.of("error", "Not logged in"));
+    }
+
+    private ResponseEntity<?> tooManyAttempts(long seconds) {
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header("Retry-After", Long.toString(seconds))
+                .body(Map.of("error", "Too many attempts. Try again later.",
+                             "retryAfterSeconds", seconds));
     }
 }
